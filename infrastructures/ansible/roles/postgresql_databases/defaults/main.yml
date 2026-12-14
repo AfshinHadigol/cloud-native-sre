@@ -1,0 +1,5 @@
+---
+postgresql_secret_type: kubernetes.io/basic-auth
+postgresql_sql_identifier_pattern: '^[a-z_][a-z0-9_]{0,62}$'
+postgresql_secret_name_pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+

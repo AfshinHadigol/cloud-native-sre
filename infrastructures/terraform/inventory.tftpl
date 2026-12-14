@@ -1,0 +1,15 @@
+[k3s_servers]
+%{ for node_name in node_names ~}
+${node_name} ansible_host=${public_ipv4_addresses[node_name]} ansible_user=${ansible_user} ansible_ssh_private_key_file=${ssh_private_key_file}
+%{ endfor ~}
+
+[k3s_initial_server]
+${initial_server_name}
+
+[k3s_cluster:children]
+k3s_servers
+
+[all:vars]
+ansible_python_interpreter=/usr/bin/python3
+k3s_cluster_cidr=${pod_cidr}
+k3s_service_cidr=${service_cidr}

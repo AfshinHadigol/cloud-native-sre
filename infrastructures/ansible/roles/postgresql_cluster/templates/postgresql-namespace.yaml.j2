@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ postgresql_namespace }}
+  labels:
+    app.kubernetes.io/part-of: postgresql-platform
+    environment: stage

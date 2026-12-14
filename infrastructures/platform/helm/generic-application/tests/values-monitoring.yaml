@@ -1,0 +1,30 @@
+application:
+  name: ip-country-api
+image:
+  repository: registry-placeholder/app
+  digest: sha256:2222222222222222222222222222222222222222222222222222222222222222
+monitoring:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    path: /metrics
+    port: http
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: true
+    groups:
+      - name: application.rules
+        rules:
+          - alert: ApplicationUnavailable
+            expr: up{job="application"} == 0
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: Application metrics target is unavailable
+  dashboard:
+    enabled: true
+    folder: 08 — Applications
+    json: '{"annotations":{"list":[]},"panels":[],"schemaVersion":41,"title":"Application handoff","uid":"application-handoff"}'

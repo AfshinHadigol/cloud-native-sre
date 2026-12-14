@@ -1,0 +1,9 @@
+---
+- name: Install the pinned CloudNativePG Operator
+  hosts: k3s_initial_server
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  roles:
+    - cloudnativepg_operator

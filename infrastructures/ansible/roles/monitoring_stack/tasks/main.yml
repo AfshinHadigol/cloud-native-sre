@@ -1,0 +1,135 @@
+---
+- name: Require installation from the inventory-selected initial server
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == groups['k3s_initial_server'][0]
+      - groups['k3s_servers'] | length == 3
+
+- name: Create the ignored Controller monitoring runtime directory
+  ansible.builtin.file:
+    path: "{{ monitoring_runtime_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+- name: Download the exact pinned chart package with checksum verification
+  ansible.builtin.get_url:
+    url: "{{ monitoring_chart_url }}"
+    dest: "{{ monitoring_runtime_dir }}/{{ monitoring_chart_name }}-{{ monitoring_chart_version }}.tgz"
+    checksum: "sha256:{{ monitoring_chart_sha256 }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+
+- name: Verify pinned chart metadata independently
+  ansible.builtin.shell: |
+    set -euo pipefail
+    package={{ (monitoring_runtime_dir + '/' + monitoring_chart_name + '-' + monitoring_chart_version + '.tgz') | quote }}
+    test "$(sha256sum "$package" | awk '{print $1}')" = {{ monitoring_chart_sha256 | quote }}
+    metadata="$(tar -xOf "$package" {{ monitoring_chart_name }}/Chart.yaml | python3 -c 'import sys,yaml; value=yaml.safe_load(sys.stdin); print(value["name"], value["version"], value["appVersion"])')"
+    test "$metadata" = {{ (monitoring_chart_name + ' ' + monitoring_chart_version + ' ' + monitoring_chart_app_version) | quote }}
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Converge the stable Grafana administrator Secret
+  ansible.builtin.include_tasks: grafana-secret.yml
+
+- name: Render K3s Helm Controller resources
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ monitoring_runtime_dir }}/{{ item.dest }}"
+    mode: "0600"
+  loop:
+    - {src: monitoring-helmchartconfig.yaml.j2, dest: monitoring-helmchartconfig.yaml}
+    - {src: monitoring-helmchart.yaml.j2, dest: monitoring-helmchart.yaml}
+  delegate_to: localhost
+  become: false
+
+- name: Apply HelmChartConfig before HelmChart
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig, "{{ k3s_kubeconfig_materialized_path }}", apply, -f, "{{ monitoring_runtime_dir }}/monitoring-helmchartconfig.yaml"]
+  delegate_to: localhost
+  become: false
+  register: monitoring_helmchartconfig_apply
+  changed_when: "'created' in monitoring_helmchartconfig_apply.stdout or 'configured' in monitoring_helmchartconfig_apply.stdout"
+
+- name: Apply the pinned K3s HelmChart
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig, "{{ k3s_kubeconfig_materialized_path }}", apply, -f, "{{ monitoring_runtime_dir }}/monitoring-helmchart.yaml"]
+  delegate_to: localhost
+  become: false
+  register: monitoring_helmchart_apply
+  changed_when: "'created' in monitoring_helmchart_apply.stdout or 'configured' in monitoring_helmchart_apply.stdout"
+
+- name: Wait for Prometheus Operator CRDs and Helm reconciliation
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    for attempt in $(seq 1 120); do
+      if kubectl --kubeconfig "$kubeconfig" get crd prometheuses.monitoring.coreos.com servicemonitors.monitoring.coreos.com prometheusrules.monitoring.coreos.com >/dev/null 2>&1 &&
+         kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get deployment -l app.kubernetes.io/name=kube-prometheus-stack-prometheus-operator -o name | grep -q .; then
+        exit 0
+      fi
+      sleep 5
+    done
+    kubectl --kubeconfig "$kubeconfig" -n kube-system get helmchart {{ monitoring_release }} -o yaml >&2
+    exit 1
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Configure inventory-derived embedded-etcd discovery
+  ansible.builtin.include_tasks: k3s-metrics.yml
+
+- name: Provision curated dashboards
+  ansible.builtin.include_tasks: dashboards.yml
+
+- name: Provision platform alerting
+  ansible.builtin.include_tasks: alerting.yml
+
+- name: Wait for all monitoring Pods and PVCs
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    for attempt in $(seq 1 180); do
+      pods="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pods -o json)"
+      pod_count="$(jq '.items | length' <<<"$pods")"
+      not_ready="$(jq '[.items[] | select(.status.phase != "Running" or ([.status.containerStatuses[]? | select(.ready == false)] | length) > 0)] | length' <<<"$pods")"
+      pvc_count="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pvc -o json | jq '.items | length')"
+      pvc_bound="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pvc -o json | jq '[.items[] | select(.status.phase == "Bound")] | length')"
+      if test "$pod_count" -ge 8 -a "$not_ready" -eq 0 -a "$pvc_count" -eq 3 -a "$pvc_bound" -eq 3; then exit 0; fi
+      sleep 5
+    done
+    kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pods,pvc -o wide >&2
+    exit 1
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Require public Grafana and private Prometheus and Alertmanager services
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    for attempt in $(seq 1 12); do
+      if services="$(kubectl --request-timeout=30s --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get services -o json)"; then
+        break
+      fi
+      test "$attempt" -lt 12
+      sleep 5
+    done
+    test "$(jq '[.items[] | select(.metadata.name | test("grafana")) | .spec.ports[] | select(.nodePort == {{ monitoring_grafana_nodeport }})] | length' <<<"$services")" -eq 1
+    test "$(jq '[.items[] | select((.metadata.name | test("(^|-)prometheus(-operated)?$|(^|-)alertmanager(-operated)?$")) and (.spec.type != "ClusterIP"))] | length' <<<"$services")" -eq 0
+    test "$(jq '[.items[] | .spec.ports[]? | select(.nodePort == 30080)] | length' <<<"$services")" -eq 0
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false

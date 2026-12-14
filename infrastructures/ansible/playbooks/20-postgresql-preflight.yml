@@ -1,0 +1,9 @@
+---
+- name: Validate the PostgreSQL platform prerequisites
+  hosts: k3s_initial_server
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  roles:
+    - postgresql_preflight

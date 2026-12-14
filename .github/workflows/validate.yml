@@ -1,0 +1,89 @@
+name: Validate portfolio
+
+on:
+  push:
+    branches: [main, portfolio/public-readiness]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  application:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: app
+    services:
+      postgres:
+        image: postgres:18.4-bookworm@sha256:16fa100a3a6e92c0556632870455e7f8c6f3df5cefddd67d6b95292732bd7ff0
+        env:
+          POSTGRES_DB: ip_country_ci
+          POSTGRES_USER: ci
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U ci -d ip_country_ci"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.13'
+      - run: python -m pip install uv==0.11.20
+      - name: Lock, lint, type-check and test
+        env:
+          DATABASE_URL: postgresql+psycopg://ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/ip_country_ci
+          APP_ENV: test
+          GEOIP_PROVIDER: fake
+        run: |
+          uv lock --check
+          uv sync --frozen --all-groups
+          uv run ruff format --check .
+          uv run ruff check .
+          uv run mypy
+          uv run pytest -m "unit or api"
+          uv run alembic upgrade head
+          uv run alembic check
+          TEST_DATABASE_URL="$DATABASE_URL" uv run pytest -m integration
+      - name: Validate delivery contracts
+        run: |
+          uv run python deploy/scripts/validate-monitoring.py
+          uv run python deploy/scripts/validate-dockerfile.py
+          uv run python deploy/scripts/validate-ci-contract.py
+          uv run python deploy/scripts/validate-repository.py
+
+  platform:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: infrastructures
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.13'
+      - run: python -m pip install ansible-core==2.21.2 PyYAML==6.0.3
+      - name: Check synthetic inventory and playbook syntax
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/infrastructures/ansible/ansible.cfg
+        run: |
+          inventory=ansible/inventories/stage/hosts.ini.example
+          ansible-inventory -i "$inventory" --graph
+          for playbook in ansible/playbooks/*.yml; do
+            ansible-playbook -i "$inventory" --syntax-check "$playbook"
+          done
+      - name: Check Helm and PostgreSQL contracts
+        run: |
+          make helm-lint helm-template helm-test
+          python ansible/roles/postgresql_verify/files/static-validate.py --root .

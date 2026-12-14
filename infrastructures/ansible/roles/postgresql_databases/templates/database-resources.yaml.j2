@@ -1,0 +1,58 @@
+{% for role_kind in ['owner', 'migration', 'runtime'] %}
+{% set role_name = item[role_kind + '_role'] %}
+{% set secret_name = item[role_kind + '_secret_name'] %}
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: {{ role_name | replace('_', '-') }}
+  namespace: {{ postgresql_namespace }}
+  labels:
+    app.kubernetes.io/part-of: postgresql-platform
+    postgresql.cnpg.io/database: {{ item.name }}
+spec:
+  cluster:
+    name: {{ postgresql_cluster_name }}
+  name: {{ role_name }}
+  ensure: present
+  login: true
+  superuser: false
+  createdb: false
+  createrole: false
+  replication: false
+  bypassrls: false
+  inherit: true
+{% if role_kind == 'migration' %}
+  inRoles:
+    - {{ item.owner_role }}
+{% endif %}
+  passwordSecret:
+    name: {{ secret_name }}
+  databaseRoleReclaimPolicy: retain
+---
+{% endfor %}
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: {{ item.name | replace('_', '-') }}
+  namespace: {{ postgresql_namespace }}
+  annotations:
+    postgresql.cnpg.io/catalog-revision: "1"
+  labels:
+    app.kubernetes.io/part-of: postgresql-platform
+spec:
+  cluster:
+    name: {{ postgresql_cluster_name }}
+  name: {{ item.name }}
+  owner: {{ item.owner_role }}
+  ensure: present
+  databaseReclaimPolicy: retain
+  schemas:
+    - name: {{ item.schema }}
+      owner: {{ item.owner_role }}
+{% if item.extensions | length > 0 %}
+  extensions:
+{% for extension in item.extensions %}
+    - name: {{ extension }}
+      ensure: present
+{% endfor %}
+{% endif %}

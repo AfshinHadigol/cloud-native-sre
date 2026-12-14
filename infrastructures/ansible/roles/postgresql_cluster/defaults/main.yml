@@ -1,0 +1,10 @@
+---
+postgresql_requests_cpu: 250m
+postgresql_requests_memory: 512Mi
+postgresql_limits_cpu: "2"
+postgresql_limits_memory: 2Gi
+postgresql_max_connections: "100"
+postgresql_shared_buffers: 512MB
+postgresql_effective_cache_size: 1536MB
+postgresql_work_mem: 8MB
+postgresql_maintenance_work_mem: 128MB

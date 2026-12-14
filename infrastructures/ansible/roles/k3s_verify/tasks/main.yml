@@ -1,0 +1,210 @@
+---
+- name: Require active K3s service on every server
+  ansible.builtin.command: systemctl is-active k3s.service
+  changed_when: false
+
+- name: Require the exact pinned K3s version on every server
+  ansible.builtin.shell: |
+    set -o pipefail
+    k3s --version | head -1 | grep -F {{ k3s_version | quote }}
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Verify local API readiness on every server
+  ansible.builtin.command: k3s kubectl get --raw=/readyz
+  register: k3s_local_readyz
+  changed_when: false
+  failed_when: k3s_local_readyz.rc != 0 or k3s_local_readyz.stdout | trim != 'ok'
+
+- name: Require protected local K3s configuration and kubeconfig
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /etc/rancher/k3s/config.yaml
+    - /etc/rancher/k3s/k3s.yaml
+  register: k3s_local_protected_files
+
+- name: Require mode 0600 for K3s configuration and kubeconfig
+  ansible.builtin.assert:
+    that:
+      - k3s_local_protected_files.results | map(attribute='stat.mode') | unique | list == ['0600']
+
+- name: Verify all required TCP contracts from every node
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item.0].ansible_host }}"
+    port: "{{ item.1 }}"
+    state: started
+    connect_timeout: 3
+    timeout: 15
+  loop: "{{ groups['k3s_servers'] | product([2379, 2380, 2381, 6443, 10250]) | list }}"
+
+- name: Verify Flannel VXLAN on every server
+  ansible.builtin.shell: |
+    set -o pipefail
+    ip -d link show flannel.1 | grep -E 'vxlan.*dstport 8472'
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Read cluster nodes through the Controller kubeconfig
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ k3s_kubeconfig_materialized_path }}"
+      - get
+      - nodes
+      - -o
+      - json
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: k3s_verify_nodes
+  changed_when: false
+
+- name: Parse the expected node map
+  ansible.builtin.set_fact:
+    k3s_verify_node_items: "{{ (k3s_verify_nodes.stdout | from_json)['items'] }}"
+    k3s_verify_expected_addresses: "{{ dict(groups['k3s_servers'] | zip(groups['k3s_servers'] | map('extract', hostvars, 'ansible_host'))) }}"
+  run_once: true
+
+- name: Require exactly the inventory nodes, Ready server/control-plane/etcd roles, addresses, and version
+  ansible.builtin.assert:
+    that:
+      - k3s_verify_node_items | length == k3s_expected_node_count
+      - k3s_verify_node_items | map(attribute='metadata.name') | sort == groups['k3s_servers'] | sort
+      - item.metadata.name in groups['k3s_servers']
+      - item.status.conditions | selectattr('type', 'equalto', 'Ready') | map(attribute='status') | first == 'True'
+      - item.status.conditions | selectattr('type', 'equalto', 'EtcdIsVoter') | map(attribute='status') | first == 'True'
+      - "'node-role.kubernetes.io/control-plane' in item.metadata.labels"
+      - "'node-role.kubernetes.io/etcd' in item.metadata.labels"
+      - item.status.nodeInfo.kubeletVersion == k3s_version
+      - item.status.addresses | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | first == k3s_verify_expected_addresses[item.metadata.name]
+      - item.status.addresses | selectattr('type', 'equalto', 'ExternalIP') | map(attribute='address') | first == k3s_verify_expected_addresses[item.metadata.name]
+    quiet: true
+  loop: "{{ k3s_verify_node_items }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  run_once: true
+
+- name: Verify embedded-etcd health, leadership, voters, and member names
+  ansible.builtin.shell: |
+    set -euo pipefail
+    leaders=0
+    learners=0
+    {% for host in groups['k3s_servers'] %}
+    health="$(curl --max-time 10 -fsS http://{{ hostvars[host].ansible_host }}:2381/health)"
+    jq -e '.health == true or .health == "true"' <<<"$health" >/dev/null
+    metrics="$(curl --max-time 10 -fsS http://{{ hostvars[host].ansible_host }}:2381/metrics)"
+    if grep -Eq '^etcd_server_is_leader 1(\.0)?$' <<<"$metrics"; then leaders=$((leaders + 1)); fi
+    if grep -Eq '^etcd_server_is_learner 1(\.0)?$' <<<"$metrics"; then learners=$((learners + 1)); fi
+    {% endfor %}
+    nodes="$(k3s kubectl get nodes -o json)"
+    members="$(jq '[.items[] | select(any(.status.conditions[]; .type == "EtcdIsVoter" and .status == "True"))] | length' <<<"$nodes")"
+    names="$(jq -r '[.items[].metadata.annotations["etcd.k3s.cattle.io/node-name"]] | sort | join(",")' <<<"$nodes")"
+    test "$members" -eq {{ k3s_expected_node_count }}
+    test "$(tr ',' '\n' <<<"$names" | sort -u | wc -l)" -eq {{ k3s_expected_node_count }}
+    test "$leaders" -eq 1
+    test "$learners" -eq 0
+    printf 'members=%s\nmember_names=%s\nhealthy=%s\nleaders=%s\nlearners=%s\n' "$members" "$names" "$members" "$leaders" "$learners"
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ k3s_initial_host }}"
+  run_once: true
+  register: k3s_verify_etcd
+  changed_when: false
+
+- name: Read required system deployments through the Controller kubeconfig
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ k3s_kubeconfig_materialized_path }}"
+      - -n
+      - kube-system
+      - get
+      - deployment
+      - coredns
+      - metrics-server
+      - local-path-provisioner
+      - -o
+      - json
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: k3s_verify_system_deployments
+  changed_when: false
+
+- name: Require every packaged system deployment to be available
+  ansible.builtin.assert:
+    that:
+      - (k3s_verify_system_deployments.stdout | from_json)['items'] | length == 3
+      - item.status.availableReplicas | default(0) | int >= 1
+      - item.status.readyReplicas | default(0) | int >= 1
+    quiet: true
+  loop: "{{ (k3s_verify_system_deployments.stdout | from_json)['items'] }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  run_once: true
+
+- name: Read cluster namespaces, services, workloads, and storage
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespaces="$(kubectl --kubeconfig "$kubeconfig" get namespaces -o json)"
+    services="$(kubectl --kubeconfig "$kubeconfig" get services -A -o json)"
+    pods="$(kubectl --kubeconfig "$kubeconfig" get pods -A -o json)"
+    storage="$(kubectl --kubeconfig "$kubeconfig" get storageclass -o json)"
+    test "$(jq '[.items[] | select(.spec.type == "NodePort")] | length' <<<"$services")" -eq 2
+    test "$(jq '[.items[] | select(.spec.type == "NodePort" and (.metadata.name | test("grafana"))) | .spec.ports[] | select(.nodePort == 30300)] | length' <<<"$services")" -eq 1
+    test "$(jq --arg namespace {{ k3s_application_namespace | quote }} --argjson port {{ k3s_application_nodeport }} \
+      '[.items[] | select(.metadata.namespace == $namespace and .spec.type == "NodePort") | .spec.ports[] | select(.nodePort == $port)] | length' <<<"$services")" -eq 1
+    test "$(jq '[.items[] | select(.status.phase != "Running" and .status.phase != "Succeeded")] | length' <<<"$pods")" -eq 0
+    test "$(jq '[.items[] | select(.metadata.name == "application")] | length' <<<"$namespaces")" -eq 0
+    test "$(jq '[.items[] | select(.metadata.name == "local-path" and .metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true")] | length' <<<"$storage")" -eq 1
+    test "$(jq '.items | length' <<<"$storage")" -eq 1
+    test "$(jq '[.items[] | select((.metadata.name | test("traefik|svclb"; "i")) or (.metadata.namespace | test("application"; "i")))] | length' <<<"$pods")" -eq 0
+    test "$(jq '[.items[] | select(.metadata.namespace == "database" and .spec.type != "ClusterIP")] | length' <<<"$services")" -eq 0
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  run_once: true
+  changed_when: false
+
+- name: Verify secrets encryption on the initial server
+  ansible.builtin.command: k3s secrets-encrypt status
+  delegate_to: "{{ k3s_initial_host }}"
+  run_once: true
+  register: k3s_verify_encryption
+  changed_when: false
+
+- name: Require secrets encryption enabled
+  ansible.builtin.assert:
+    that:
+      - "'Encryption Status: Enabled' in k3s_verify_encryption.stdout"
+  run_once: true
+
+- name: Verify snapshot policy and deterministic snapshot uniqueness
+  ansible.builtin.shell: |
+    set -euo pipefail
+    grep -Fq 'etcd-snapshot-schedule-cron: "{{ k3s_etcd_snapshot_schedule }}"' /etc/rancher/k3s/config.yaml
+    grep -Fq 'etcd-snapshot-retention: {{ k3s_etcd_snapshot_retention }}' /etc/rancher/k3s/config.yaml
+    test "$(k3s etcd-snapshot ls | grep -F -c {{ k3s_snapshot_name | quote }})" -eq 1
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ k3s_initial_host }}"
+  run_once: true
+  changed_when: false
+
+- name: Report concise verified K3s status
+  ansible.builtin.debug:
+    msg:
+      nodes: "{{ k3s_verify_node_items | map(attribute='metadata.name') | list }}"
+      version: "{{ k3s_version }}"
+      etcd: "{{ k3s_verify_etcd.stdout_lines }}"
+      disabled_components: "{{ k3s_disable_components }}"
+      snapshot: "{{ k3s_snapshot_name }}"
+      changed_contract: 0
+  run_once: true

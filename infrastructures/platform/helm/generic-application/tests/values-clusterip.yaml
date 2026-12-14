@@ -1,0 +1,22 @@
+application:
+  name: contract-test
+image:
+  repository: registry.example.invalid/team/service
+  digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+service:
+  type: ClusterIP
+  nodePort: null
+runtimeSecret:
+  create: true
+  name: contract-test-config
+  stringData:
+    GEOIP_PROVIDER: test-provider
+probes:
+  liveness:
+    httpHeaders:
+      - name: Host
+        value: localhost
+  readiness:
+    httpHeaders:
+      - name: Host
+        value: localhost

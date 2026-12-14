@@ -1,0 +1,26 @@
+---
+postgresql_databases:
+  - name: ip_country
+    owner_role: ip_country_owner
+    migration_role: ip_country_migration
+    runtime_role: ip_country_app
+    owner_secret_name: ip-country-db-owner
+    migration_secret_name: ip-country-db-migration
+    runtime_secret_name: ip-country-db-runtime
+    schema: public
+    extensions:
+      - pg_stat_statements
+    runtime_privileges:
+      - SELECT
+      - INSERT
+      - UPDATE
+      - DELETE
+    connection:
+      service: stage-postgresql-rw
+      port: 5432
+      sslmode: require
+    application_handoff:
+      target_namespace: ip-country-api
+      target_runtime_secret_name: ip-country-database
+      target_migration_secret_name: ip-country-database-migration
+

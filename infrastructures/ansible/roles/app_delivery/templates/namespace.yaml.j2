@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ app_delivery_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: ansible
+    platform.cloud-native-sre.example/environment: stage
+    platform.cloud-native-sre.example/purpose: application-delivery

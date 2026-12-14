@@ -1,0 +1,164 @@
+---
+- name: Run explicitly requested PostgreSQL recovery validation
+  hosts: k3s_initial_server
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  vars:
+    postgresql_test_mode: all
+    postgresql_preserve_backup: false
+  tasks:
+    - name: Require a supported explicit recovery test mode
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == groups['k3s_initial_server'][0]
+          - postgresql_test_mode in ['all', 'recovery', 'backup']
+
+    - name: Create protected recovery runtime directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ postgresql_runtime_dir }}"
+        - "{{ postgresql_backup_dir }}"
+      delegate_to: localhost
+      become: false
+
+    - name: Validate controlled primary failover and replica recovery
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+        namespace={{ postgresql_namespace | quote }}
+        cluster={{ postgresql_cluster_name | quote }}
+        original_primary="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l "cnpg.io/cluster=$cluster,role=primary" -o jsonpath='{.items[0].metadata.name}')"
+        original_uid="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod "$original_primary" -o jsonpath='{.metadata.uid}')"
+        timeline_before="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$original_primary" -c postgres -- psql -XAt -d ip_country -v ON_ERROR_STOP=1 -c "SELECT timeline_id FROM pg_catalog.pg_control_checkpoint();")"
+        kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec -i "$original_primary" -c postgres -- psql -X -d ip_country -v ON_ERROR_STOP=1 <<'SQL' >/dev/null
+        SET ROLE ip_country_owner;
+        CREATE TABLE IF NOT EXISTS public.platform_recovery_probe (
+          probe_key text PRIMARY KEY,
+          probe_value text NOT NULL
+        );
+        INSERT INTO public.platform_recovery_probe(probe_key, probe_value)
+          VALUES ('controlled-failover', 'durable')
+          ON CONFLICT (probe_key) DO UPDATE SET probe_value = EXCLUDED.probe_value;
+        SQL
+        start="$(date +%s)"
+        kubectl --kubeconfig "$kubeconfig" -n "$namespace" delete pod "$original_primary" --wait=false >/dev/null
+        new_primary=''
+        for attempt in $(seq 1 180); do
+          new_primary="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l "cnpg.io/cluster=$cluster,role=primary" -o json 2>/dev/null | jq -r --arg old "$original_primary" '[.items[] | select(.metadata.name != $old and .status.phase == "Running" and ([.status.containerStatuses[]? | select(.ready == false)] | length) == 0)] | .[0].metadata.name // empty')"
+          pods="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l "cnpg.io/cluster=$cluster" -o json)"
+          ready="$(jq '[.items[] | select(.status.phase == "Running" and ([.status.containerStatuses[]? | select(.ready == false)] | length) == 0)] | length' <<<"$pods")"
+          if test -n "$new_primary" -a "$ready" -eq 3; then break; fi
+          sleep 5
+        done
+        test -n "$new_primary"
+        recovery_seconds="$(( $(date +%s) - start ))"
+        new_uid="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod "$new_primary" -o jsonpath='{.metadata.uid}')"
+        test "$new_uid" != "$original_uid"
+        timeline_after="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$new_primary" -c postgres -- psql -XAt -d ip_country -v ON_ERROR_STOP=1 -c "SELECT timeline_id FROM pg_catalog.pg_control_checkpoint();")"
+        test "$timeline_after" -ge "$timeline_before"
+        value="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$new_primary" -c postgres -- psql -XAt -d ip_country -v ON_ERROR_STOP=1 -c "SELECT probe_value FROM public.platform_recovery_probe WHERE probe_key='controlled-failover';")"
+        test "$value" = durable
+        rw_endpoint="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get endpointslice -l kubernetes.io/service-name=${cluster}-rw -o json | jq -r '.items[].endpoints[].targetRef.name' | sort -u)"
+        test "$rw_endpoint" = "$new_primary"
+        sync_count="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$new_primary" -c postgres -- psql -XAt -d postgres -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_catalog.pg_stat_replication WHERE state='streaming' AND sync_state IN ('sync','quorum');")"
+        test "$sync_count" -ge 1
+
+        replica="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l "cnpg.io/cluster=$cluster,role=replica" -o json | jq -r '.items | sort_by(.metadata.name) | .[0].metadata.name')"
+        replica_uid_before="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod "$replica" -o jsonpath='{.metadata.uid}')"
+        pvc="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod "$replica" -o json | jq -r '.spec.volumes[] | select(.name == "pgdata") | .persistentVolumeClaim.claimName')"
+        pvc_uid_before="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pvc "$pvc" -o jsonpath='{.metadata.uid}')"
+        replica_start="$(date +%s)"
+        kubectl --kubeconfig "$kubeconfig" -n "$namespace" delete pod "$replica" --wait=false >/dev/null
+        replica_uid_after=''
+        for attempt in $(seq 1 180); do
+          replica_json="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod "$replica" -o json 2>/dev/null || true)"
+          if test -z "$replica_json"; then replica_json='{}'; fi
+          replica_uid_after="$(jq -r '.metadata.uid // empty' <<<"$replica_json")"
+          replica_ready="$(jq -r '(.status.phase == "Running" and ([.status.containerStatuses[]? | select(.ready == false)] | length) == 0) // false' <<<"$replica_json")"
+          if test -n "$replica_uid_after" -a "$replica_uid_after" != "$replica_uid_before" -a "$replica_ready" = true; then break; fi
+          sleep 5
+        done
+        test -n "$replica_uid_after"
+        test "$replica_uid_after" != "$replica_uid_before"
+        pvc_uid_after="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pvc "$pvc" -o jsonpath='{.metadata.uid}')"
+        test "$pvc_uid_after" = "$pvc_uid_before"
+        replica_seconds="$(( $(date +%s) - replica_start ))"
+
+        prometheus="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-prometheus -o json | jq -r '.items[0].metadata.name')"
+        for attempt in $(seq 1 60); do
+          targets="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${prometheus}:9090/proxy/api/v1/targets")"
+          pg_up="$(jq --arg pg_namespace {{ postgresql_namespace | quote }} --arg pod_prefix {{ (postgresql_cluster_name + '-') | quote }} '[.data.activeTargets[] | select(.health == "up" and .labels.namespace == $pg_namespace and ((.labels.pod // "") | startswith($pod_prefix)))] | length' <<<"$targets")"
+          pg_down="$(jq --arg pg_namespace {{ postgresql_namespace | quote }} --arg pod_prefix {{ (postgresql_cluster_name + '-') | quote }} '[.data.activeTargets[] | select(.health != "up" and .labels.namespace == $pg_namespace and ((.labels.pod // "") | startswith($pod_prefix)))] | length' <<<"$targets")"
+          if test "$pg_up" -eq 3 -a "$pg_down" -eq 0; then break; fi
+          sleep 5
+        done
+        test "$pg_up" -eq 3
+        test "$pg_down" -eq 0
+        printf 'original_primary=%s\nnew_primary=%s\nrecovery_seconds=%s\ntimeline_before=%s\ntimeline_after=%s\ndata_validation=passed\nrw_service_endpoint=passed\nsynchronous_replicas=%s\nreplica=%s\nreplica_recovery_seconds=%s\npvc=%s\npvc_uid_stable=true\nprometheus_targets_up=%s\nprometheus_targets_down=%s\n' "$original_primary" "$new_primary" "$recovery_seconds" "$timeline_before" "$timeline_after" "$sync_count" "$replica" "$replica_seconds" "$pvc" "$pg_up" "$pg_down"
+      args:
+        executable: /bin/bash
+      delegate_to: localhost
+      become: false
+      register: postgresql_recovery_result
+      changed_when: true
+      when: postgresql_test_mode in ['all', 'recovery']
+
+    - name: Store the sanitized recovery result in protected runtime
+      ansible.builtin.copy:
+        content: "{{ postgresql_recovery_result.stdout }}\n"
+        dest: "{{ postgresql_runtime_dir }}/recovery-result.txt"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      when: postgresql_test_mode in ['all', 'recovery']
+
+    - name: Validate logical backup and temporary restore
+      ansible.builtin.shell: |
+        set -euo pipefail
+        umask 077
+        kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+        namespace={{ postgresql_namespace | quote }}
+        cluster={{ postgresql_cluster_name | quote }}
+        primary="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l "cnpg.io/cluster=$cluster,role=primary" -o jsonpath='{.items[0].metadata.name}')"
+        stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+        dump={{ postgresql_backup_dir | quote }}/ip_country-${stamp}.dump
+        restore_db="cnpg_restore_verify_$(date +%s)"
+        cleanup() {
+          kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -X -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$restore_db\" WITH (FORCE);" >/dev/null 2>&1 || true
+          if ! {{ postgresql_preserve_backup | bool | lower }} && test -f "$dump"; then unlink "$dump"; fi
+        }
+        trap cleanup EXIT
+        kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- pg_dump -Fc -d ip_country >"$dump"
+        chmod 0600 "$dump"
+        test -s "$dump"
+        checksum="$(sha256sum "$dump" | awk '{print $1}')"
+        kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- createdb "$restore_db"
+        kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec -i "$primary" -c postgres -- pg_restore --exit-on-error --no-owner --no-privileges -d "$restore_db" <"$dump" >/dev/null
+        restored="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d "$restore_db" -v ON_ERROR_STOP=1 -c "SELECT probe_value FROM public.platform_recovery_probe WHERE probe_key='controlled-failover';")"
+        test "$restored" = durable
+        cleanup
+        trap - EXIT
+        preserved={{ postgresql_preserve_backup | bool | lower }}
+        if ! $preserved; then test ! -e "$dump"; fi
+        printf 'backup_type=logical_pg_dump_custom\nsha256=%s\ntemporary_restore=passed\ndata_validation=passed\ntemporary_database_removed=true\ndump_preserved=%s\nexternal_scheduled_backup=not_configured\n' "$checksum" "$preserved"
+      args:
+        executable: /bin/bash
+      delegate_to: localhost
+      become: false
+      register: postgresql_backup_restore_result
+      changed_when: true
+      when: postgresql_test_mode in ['all', 'backup']
+
+    - name: Store the sanitized backup and restore result in protected runtime
+      ansible.builtin.copy:
+        content: "{{ postgresql_backup_restore_result.stdout }}\n"
+        dest: "{{ postgresql_runtime_dir }}/backup-restore-result.txt"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      when: postgresql_test_mode in ['all', 'backup']

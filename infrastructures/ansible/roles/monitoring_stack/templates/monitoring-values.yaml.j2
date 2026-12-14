@@ -1,0 +1,205 @@
+fullnameOverride: kube-prometheus-stack
+
+crds:
+  enabled: true
+
+defaultRules:
+  create: true
+  disabled:
+    InfoInhibitor: true
+  rules:
+    kubeControllerManager: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeProxy: false
+    kubeEtcd: false
+
+kubeApiServer:
+  enabled: true
+kubelet:
+  enabled: true
+  serviceMonitor:
+    cAdvisor: true
+    probes: true
+    resource: false
+coreDns:
+  enabled: true
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+kubeEtcd:
+  enabled: false
+
+prometheusOperator:
+  enabled: true
+  image:
+    registry: m.daocloud.io
+    repository: quay.io/prometheus-operator/prometheus-operator
+    tag: v0.90.1
+  prometheusConfigReloader:
+    image:
+      registry: m.daocloud.io
+      repository: quay.io/prometheus-operator/prometheus-config-reloader
+      tag: v0.90.1
+  prometheusDefaultBaseImageRegistry: m.daocloud.io
+  prometheusDefaultBaseImage: quay.io/prometheus/prometheus
+  alertmanagerDefaultBaseImageRegistry: m.daocloud.io
+  alertmanagerDefaultBaseImage: quay.io/prometheus/alertmanager
+  resources:
+    requests: {cpu: 100m, memory: 200Mi}
+    limits: {cpu: 500m, memory: 500Mi}
+
+kube-state-metrics:
+  fullnameOverride: kube-prometheus-stack-kube-state-metrics
+  replicas: 1
+  image:
+    registry: m.daocloud.io
+    repository: registry.k8s.io/kube-state-metrics/kube-state-metrics
+    tag: v2.18.0
+  resources:
+    requests: {cpu: 50m, memory: 100Mi}
+    limits: {cpu: 300m, memory: 300Mi}
+
+prometheus-node-exporter:
+  fullnameOverride: kube-prometheus-stack-node-exporter
+  hostNetwork: false
+  image:
+    registry: m.daocloud.io
+    repository: quay.io/prometheus/node-exporter
+    tag: v1.11.1
+  resources:
+    requests: {cpu: 30m, memory: 50Mi}
+    limits: {cpu: 200m, memory: 150Mi}
+
+prometheus:
+  enabled: true
+  service:
+    type: ClusterIP
+  prometheusSpec:
+    replicas: 1
+    retention: 7d
+    retentionSize: 9GB
+    serviceDiscoveryRole: EndpointSlice
+    image:
+      registry: m.daocloud.io
+      repository: quay.io/prometheus/prometheus
+      tag: v3.11.3-distroless
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    serviceMonitorNamespaceSelector: {}
+    podMonitorNamespaceSelector: {}
+    ruleNamespaceSelector: {}
+    resources:
+      requests: {cpu: 300m, memory: 1Gi}
+      limits: {cpu: "2", memory: 3Gi}
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: {{ monitoring_prometheus_storage }}
+
+grafana:
+  enabled: true
+  fullnameOverride: kube-prometheus-stack-grafana
+  replicas: 1
+  defaultDashboardsEnabled: false
+  admin:
+    existingSecret: {{ monitoring_grafana_secret }}
+    userKey: admin-user
+    passwordKey: admin-password
+  grafana.ini:
+    users:
+      allow_sign_up: false
+    auth.anonymous:
+      enabled: false
+  service:
+    type: NodePort
+    nodePort: {{ monitoring_grafana_nodeport }}
+  persistence:
+    enabled: true
+    type: sts
+    storageClassName: local-path
+    accessModes: [ReadWriteOnce]
+    size: {{ monitoring_grafana_storage }}
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+      folderAnnotation: grafana_folder
+      provider:
+        foldersFromFilesStructure: true
+        allowUiUpdates: false
+        disableDelete: false
+    datasources:
+      enabled: true
+      defaultDatasourceEnabled: true
+      isDefaultDatasource: true
+      uid: prometheus
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: 700m, memory: 1Gi}
+
+alertmanager:
+  enabled: true
+  service:
+    type: ClusterIP
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: assessment-info
+      group_by: [alertname, cluster, namespace, service, component]
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 4h
+      routes:
+        - receiver: assessment-null
+          matchers: ['alertname="Watchdog"']
+        - receiver: assessment-critical
+          matchers: ['severity="critical"']
+        - receiver: assessment-warning
+          matchers: ['severity="warning"']
+        - receiver: assessment-info
+          matchers: ['severity="info"']
+    inhibit_rules:
+      - source_matchers: ['severity="critical"']
+        target_matchers: ['severity="warning"']
+        equal: [component, namespace, service, cluster]
+      - source_matchers: ['alertname="CloudNativePGNoPrimary"']
+        target_matchers: ['alertname=~"CloudNativePGInstanceDown|CloudNativePGInsufficientReplicas|CloudNativePGReplicationLagHigh"']
+        equal: [cluster]
+      - source_matchers: ['alertname="ApplicationTargetDown"']
+        target_matchers: ['alertname=~"ApplicationHigh5xxRatio|ApplicationHighLatency|ApplicationProviderErrorRatioHigh|ApplicationDatabaseErrors|ApplicationCacheHitRatioLow"']
+        equal: [component, namespace]
+    receivers:
+      - name: assessment-critical
+      - name: assessment-warning
+      - name: assessment-info
+      - name: assessment-null
+  alertmanagerSpec:
+    replicas: 1
+    retention: 120h
+    image:
+      registry: m.daocloud.io
+      repository: quay.io/prometheus/alertmanager
+      tag: v0.32.1
+    resources:
+      requests: {cpu: 50m, memory: 150Mi}
+      limits: {cpu: 300m, memory: 500Mi}
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: {{ monitoring_alertmanager_storage }}

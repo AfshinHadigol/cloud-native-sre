@@ -1,0 +1,132 @@
+---
+k3s_version: "v1.36.2+k3s1"
+k3s_binary_sha256: "65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de"
+
+k3s_cluster_cidr: "10.42.0.0/16"
+k3s_service_cidr: "10.43.0.0/16"
+k3s_flannel_backend: "vxlan"
+k3s_disable_components:
+  - traefik
+  - servicelb
+k3s_secrets_encryption: true
+k3s_etcd_snapshot_schedule: "0 */12 * * *"
+k3s_etcd_snapshot_retention: 5
+
+k3s_repository_root: "{{ playbook_dir | dirname | dirname }}"
+k3s_kubeconfig_materialized_path: "{{ k3s_repository_root }}/.runtime/stage/kubeconfig"
+k3s_stage_secrets_path: "{{ k3s_repository_root }}/.runtime/stage/secrets.env"
+k3s_materializer_path: "{{ k3s_repository_root }}/scripts/materialize-stage-secrets.sh"
+k3s_initial_host: "{{ groups['k3s_initial_server'] | first }}"
+k3s_initial_address: "{{ hostvars[k3s_initial_host].ansible_host }}"
+k3s_api_endpoint: "https://{{ k3s_initial_address }}:6443"
+k3s_snapshot_name: "post-k3s-bootstrap"
+
+k3s_expected_node_count: 3
+k3s_controller_management_ip: "{{ lookup('ansible.builtin.env', 'SRE_CONTROLLER_MANAGEMENT_IP') }}"
+k3s_retired_inventory_ips: []
+k3s_minimum_vcpus: 2
+k3s_minimum_memory_mb: 4096
+k3s_minimum_root_free_bytes: 21474836480
+k3s_supported_kernel_minimum: "5.15"
+
+monitoring_namespace: monitoring
+monitoring_release: kube-prometheus-stack
+monitoring_chart_version: "85.0.1"
+monitoring_chart_app_version: "v0.90.1"
+monitoring_chart_sha256: "618e9ba12a25a99ece320455ceacfa3f4d6fcb7cc8797d3202442e54b319fe4f"
+monitoring_chart_name: kube-prometheus-stack
+monitoring_chart_url: "https://github.com/prometheus-community/helm-charts/releases/download/kube-prometheus-stack-85.0.1/kube-prometheus-stack-85.0.1.tgz"
+monitoring_grafana_nodeport: 30300
+monitoring_grafana_secret: grafana-admin
+monitoring_grafana_password_field: GRAFANA_ADMIN_PASSWORD_B64
+monitoring_prometheus_storage: 15Gi
+monitoring_grafana_storage: 2Gi
+monitoring_alertmanager_storage: 2Gi
+k3s_application_namespace: ip-country-api
+k3s_application_nodeport: 30080
+monitoring_runbook_base_url: "{{ lookup('ansible.builtin.env', 'SRE_MONITORING_RUNBOOK_URL') | default('platform/monitoring/runbooks/platform-alerts.md', true) }}"
+monitoring_folders:
+  - "00 — SRE Overview"
+  - "01 — Kubernetes"
+  - "02 — Nodes"
+  - "03 — Control Plane & etcd"
+  - "04 — Networking & DNS"
+  - "05 — Storage"
+  - "06 — Monitoring Stack"
+  - "07 — PostgreSQL"
+monitoring_dashboard_uids:
+  - k3s-reliability
+  - k3s-cluster
+  - k8s-apiserver
+  - k8s-workloads
+  - k8s-namespaces
+  - node-nodes
+  - node-use-cluster
+  - node-use-node
+  - etcd-cluster
+  - k3s-control-plane
+  - coredns-k3s
+  - k8s-network
+  - k8s-pv
+  - prometheus-overview
+  - alertmanager-overview
+  - grafana-overview
+  - cnpg-cluster-overview
+  - postgresql-capacity
+monitoring_custom_alerts:
+  - KubernetesAPIServerHigh5xx
+  - KubernetesAPIServerHighLatency
+  - CoreDNSErrorRatioHigh
+  - PrometheusStorageAlmostFull
+  - K3sEtcdMemberDown
+  - K3sEtcdNoLeader
+  - K3sEtcdHighFsyncDuration
+  - K3sEtcdDatabaseSizeHigh
+monitoring_required_builtin_alerts:
+  - KubeNodeNotReady
+  - NodeCPUHighUsage
+  - NodeMemoryHighUtilization
+  - NodeFilesystemAlmostOutOfSpace
+  - KubePodCrashLooping
+  - KubeDeploymentReplicasMismatch
+  - KubeStatefulSetReplicasMismatch
+  - KubePersistentVolumeFillingUp
+  - TargetDown
+  - PrometheusRuleFailures
+
+cloudnativepg_namespace: cnpg-system
+cloudnativepg_release: cloudnative-pg
+cloudnativepg_chart_name: cloudnative-pg
+cloudnativepg_chart_version: "0.29.0"
+cloudnativepg_app_version: "1.30.0"
+cloudnativepg_chart_url: "https://github.com/cloudnative-pg/charts/releases/download/cloudnative-pg-v0.29.0/cloudnative-pg-0.29.0.tgz"
+cloudnativepg_chart_sha256: "668e065ff53508d58238788fd35b355a925060843629a951df0e6a9362e6d32f"
+cloudnativepg_operator_image: "ghcr.io/cloudnative-pg/cloudnative-pg:1.30.0@sha256:a2701eb97cdd2a34b1fdb2cb51987f544b706e40bec72ae7146cd8580efefebb"
+cloudnativepg_runtime_dir: "{{ k3s_repository_root }}/.runtime/stage/cloudnativepg"
+
+postgresql_namespace: database
+postgresql_cluster_name: stage-postgresql
+postgresql_instances: 3
+postgresql_image: "ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie@sha256:1e6adb18ff3d5a538ff8fcc422c47652cc3b2cc133d5c87b6fd306660f36ffe9"
+postgresql_major_version: "18"
+postgresql_storage_class: local-path
+postgresql_storage_size: 10Gi
+postgresql_catalog_path: "{{ k3s_repository_root }}/platform/postgresql/databases/stage.yml"
+postgresql_runtime_dir: "{{ k3s_repository_root }}/.runtime/stage/postgresql"
+postgresql_backup_dir: "{{ k3s_repository_root }}/.runtime/stage/postgresql-backups"
+postgresql_runbook_url: "{{ lookup('ansible.builtin.env', 'SRE_POSTGRESQL_RUNBOOK_URL') | default('platform/postgresql/runbooks/postgresql-alerts.md', true) }}"
+postgresql_dashboards:
+  - {uid: cnpg-cluster-overview, file: cloudnativepg-cluster-overview.json, folder: "07 — PostgreSQL"}
+  - {uid: postgresql-capacity, file: postgresql-performance-capacity.json, folder: "07 — PostgreSQL"}
+postgresql_custom_alerts:
+  - CloudNativePGClusterNotHealthy
+  - CloudNativePGNoPrimary
+  - CloudNativePGInstanceDown
+  - CloudNativePGInsufficientReplicas
+  - CloudNativePGReplicationLagHigh
+  - CloudNativePGSynchronousReplicaUnavailable
+  - PostgreSQLConnectionsHigh
+  - PostgreSQLDeadlocksDetected
+  - PostgreSQLStorageAlmostFull
+  - PostgreSQLWALRetentionHigh
+  - CloudNativePGOperatorReconcileErrors

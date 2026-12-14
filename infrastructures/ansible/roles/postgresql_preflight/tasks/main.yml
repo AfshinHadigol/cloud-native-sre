@@ -1,0 +1,115 @@
+---
+- name: Require execution from the inventory-selected initial server
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == groups['k3s_initial_server'][0]
+      - groups['k3s_servers'] | length == 3
+
+- name: Require healthy K3s, monitoring discovery, capacity, and compatible existing state
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    nodes="$(kubectl --kubeconfig "$kubeconfig" get nodes -o json)"
+    test "$(jq '.items | length' <<<"$nodes")" -eq 3
+    test "$(jq '[.items[] | select(any(.status.conditions[]; .type == "Ready" and .status == "True"))] | length' <<<"$nodes")" -eq 3
+    test "$(jq '[.items[] | select(any(.status.conditions[]; .type == "EtcdIsVoter" and .status == "True"))] | length' <<<"$nodes")" -eq 3
+    test "$(jq --arg version {{ k3s_version | quote }} '[.items[] | select(.status.nodeInfo.kubeletVersion == $version)] | length' <<<"$nodes")" -eq 3
+
+    deployments="$(kubectl --kubeconfig "$kubeconfig" -n kube-system get deployment coredns metrics-server local-path-provisioner -o json)"
+    test "$(jq '[.items[] | select(.status.readyReplicas >= 1)] | length' <<<"$deployments")" -eq 3
+    storage="$(kubectl --kubeconfig "$kubeconfig" get storageclass -o json)"
+    test "$(jq --arg storage_class {{ postgresql_storage_class | quote }} '[.items[] | select(.metadata.name == $storage_class and .metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true" and .provisioner == "rancher.io/local-path")] | length' <<<"$storage")" -eq 1
+
+    for crd in podmonitors.monitoring.coreos.com servicemonitors.monitoring.coreos.com prometheusrules.monitoring.coreos.com prometheuses.monitoring.coreos.com; do
+      kubectl --kubeconfig "$kubeconfig" get crd "$crd" >/dev/null
+    done
+    prometheus="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get prometheus -o json)"
+    test "$(jq '[.items[] | select(.spec.podMonitorSelector == {} and .spec.podMonitorNamespaceSelector == {} and .spec.serviceMonitorSelector == {} and .spec.serviceMonitorNamespaceSelector == {} and .spec.ruleSelector == {} and .spec.ruleNamespaceSelector == {})] | length' <<<"$prometheus")" -eq 1
+    grafana="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get statefulset -l app.kubernetes.io/name=grafana -o json)"
+    test "$(jq '[.items[].spec.template.spec.containers[] | select(.name | test("grafana-sc-"))] | length' <<<"$grafana")" -ge 2
+    prom_service="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-prometheus -o json | jq -r '.items[0].metadata.name')"
+    targets="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${prom_service}:9090/proxy/api/v1/targets")"
+    test "$(jq '[.data.activeTargets[] | select(.health != "up")] | length' <<<"$targets")" -eq 0
+
+    services="$(kubectl --kubeconfig "$kubeconfig" get service -A -o json)"
+    test "$(jq --arg pg_namespace {{ postgresql_namespace | quote }} '[.items[] | select((.metadata.namespace == $pg_namespace or (.metadata.name | test("postgres|postgresql|cnpg"; "i"))) and (.spec.type != "ClusterIP"))] | length' <<<"$services")" -eq 0
+    test "$(jq '[.items[] | .spec.ports[]? | select(.nodePort == 5432)] | length' <<<"$services")" -eq 0
+
+    operator_crds="$(kubectl --kubeconfig "$kubeconfig" get crd -o json | jq '[.items[] | select(.spec.group == "postgresql.cnpg.io")] | length')"
+    operator_deployments=0
+    if kubectl --kubeconfig "$kubeconfig" get namespace {{ cloudnativepg_namespace | quote }} >/dev/null 2>&1; then
+      operator_deployments="$(kubectl --kubeconfig "$kubeconfig" -n {{ cloudnativepg_namespace }} get deployment -o json | jq '.items | length')"
+    fi
+    clusters=0
+    if test "$operator_crds" -gt 0 && kubectl --kubeconfig "$kubeconfig" get namespace {{ postgresql_namespace | quote }} >/dev/null 2>&1; then
+      clusters="$(kubectl --kubeconfig "$kubeconfig" -n {{ postgresql_namespace }} get clusters.postgresql.cnpg.io -o json | jq '.items | length')"
+    fi
+    if test "$operator_crds" -ne 0; then test "$operator_crds" -eq 11 -a "$operator_deployments" -eq 1; fi
+    if test "$clusters" -ne 0; then
+      test "$clusters" -eq 1
+      kubectl --kubeconfig "$kubeconfig" -n {{ postgresql_namespace }} get cluster {{ postgresql_cluster_name }} >/dev/null
+    fi
+
+    pvcs='{"items":[]}'
+    secrets='{"items":[]}'
+    if kubectl --kubeconfig "$kubeconfig" get namespace {{ postgresql_namespace | quote }} >/dev/null 2>&1; then
+      pvcs="$(kubectl --kubeconfig "$kubeconfig" -n {{ postgresql_namespace }} get pvc -o json)"
+      secrets="$(kubectl --kubeconfig "$kubeconfig" -n {{ postgresql_namespace }} get secret -o json)"
+    fi
+    if test "$clusters" -eq 0; then test "$(jq '.items | length' <<<"$pvcs")" -eq 0; fi
+    for name in ip-country-db-owner ip-country-db-migration ip-country-db-runtime; do
+      test "$(jq --arg name "$name" '[.items[] | select(.metadata.name == $name)] | length' <<<"$secrets")" -le 1
+    done
+
+    snapshots="$(kubectl --kubeconfig "$kubeconfig" api-resources --api-group=snapshot.storage.k8s.io -o name 2>/dev/null | wc -l)"
+    printf 'nodes=3\netcd_voters=3\nmonitoring_down=0\nstorage_class=%s\nvolume_snapshot_resources=%s\nexisting_cnpg_crds=%s\nexisting_clusters=%s\n' {{ postgresql_storage_class | quote }} "$snapshots" "$operator_crds" "$clusters"
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_preflight_cluster
+  changed_when: false
+
+- name: Verify embedded-etcd leadership from the initial K3s server
+  ansible.builtin.shell: |
+    set -euo pipefail
+    leaders=0
+    learners=0
+    {% for host in groups['k3s_servers'] %}
+    metrics="$(curl --max-time 10 -fsS http://{{ hostvars[host].ansible_host }}:2381/metrics)"
+    grep -Eq '^etcd_server_has_leader 1(\.0)?$' <<<"$metrics"
+    if grep -Eq '^etcd_server_is_leader 1(\.0)?$' <<<"$metrics"; then leaders=$((leaders + 1)); fi
+    if grep -Eq '^etcd_server_is_learner 1(\.0)?$' <<<"$metrics"; then learners=$((learners + 1)); fi
+    {% endfor %}
+    test "$leaders" -eq 1
+    test "$learners" -eq 0
+    printf 'leaders=%s\nlearners=%s\n' "$leaders" "$learners"
+  args:
+    executable: /bin/bash
+  register: postgresql_preflight_etcd
+  changed_when: false
+
+- name: Require safe live capacity on every PostgreSQL node
+  ansible.builtin.shell: |
+    set -euo pipefail
+    free_bytes="$(df -PB1 /var/lib/rancher/k3s | awk 'NR==2 {print $4}')"
+    available_kib="$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)"
+    cpu_count="$(nproc)"
+    test "$free_bytes" -ge 16106127360
+    test "$available_kib" -ge 3145728
+    test "$cpu_count" -ge 2
+    printf 'node=%s cpu=%s available_memory_kib=%s free_disk_bytes=%s\n' {{ item | quote }} "$cpu_count" "$available_kib" "$free_bytes"
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['k3s_servers'] }}"
+  register: postgresql_preflight_capacity
+  changed_when: false
+
+- name: Report the sanitized PostgreSQL preflight result
+  ansible.builtin.debug:
+    msg:
+      cluster: "{{ postgresql_preflight_cluster.stdout_lines }}"
+      etcd: "{{ postgresql_preflight_etcd.stdout_lines }}"
+      capacity: "{{ postgresql_preflight_capacity.results | map(attribute='stdout') | list }}"
+      changed_contract: 0

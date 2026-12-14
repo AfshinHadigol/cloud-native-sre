@@ -1,0 +1,5 @@
+application:
+  name: invalid-test
+image:
+  repository: registry.example.invalid/team/service
+  digest: latest

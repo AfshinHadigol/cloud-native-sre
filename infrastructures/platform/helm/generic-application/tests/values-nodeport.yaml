@@ -1,0 +1,14 @@
+application:
+  name: ip-country-api
+image:
+  repository: registry-placeholder/app
+  digest: sha256:2222222222222222222222222222222222222222222222222222222222222222
+  tag: handoff-metadata-only
+replicaCount: 3
+service:
+  type: NodePort
+  port: 80
+  targetPort: 8080
+  nodePort: 30080
+imagePullSecrets:
+  - gitlab-registry-pull

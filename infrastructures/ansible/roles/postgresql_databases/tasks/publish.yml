@@ -1,0 +1,32 @@
+---
+- name: Build the approved runtime and migration publication contract
+  ansible.builtin.set_fact:
+    postgresql_publication_contract:
+      - source: "{{ postgresql_database.runtime_secret_name }}"
+        target: "{{ postgresql_database.application_handoff.target_runtime_secret_name }}"
+      - source: "{{ postgresql_database.migration_secret_name }}"
+        target: "{{ postgresql_database.application_handoff.target_migration_secret_name }}"
+
+- name: Copy approved credential data to {{ postgresql_database.application_handoff.target_namespace }}
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    source="$(kubectl --kubeconfig "$kubeconfig" -n {{ postgresql_namespace | quote }} get secret {{ item.source | quote }} -o json)"
+    desired="$(jq --arg name {{ item.target | quote }} --arg namespace {{ postgresql_database.application_handoff.target_namespace | quote }} '{apiVersion:"v1",kind:"Secret",metadata:{name:$name,namespace:$namespace,labels:{"app.kubernetes.io/managed-by":"ansible","app.kubernetes.io/part-of":"postgresql-credential-handoff"}},type:.type,data:.data}' <<<"$source")"
+    output="$(kubectl --kubeconfig "$kubeconfig" apply -f - <<<"$desired")"
+    case "$output" in
+      *created|*configured) printf 'changed=true\n' ;;
+      *unchanged) printf 'changed=false\n' ;;
+      *) exit 1 ;;
+    esac
+  args:
+    executable: /bin/bash
+  loop: "{{ postgresql_publication_contract }}"
+  loop_control:
+    label: "{{ item.target }}"
+  delegate_to: localhost
+  become: false
+  register: postgresql_publication_apply
+  changed_when: "'changed=true' in postgresql_publication_apply.stdout"
+  no_log: true
+

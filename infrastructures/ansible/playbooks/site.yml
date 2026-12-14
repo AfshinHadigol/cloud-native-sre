@@ -1,0 +1,12 @@
+---
+- import_playbook: 00-platform-preflight.yml
+- import_playbook: 01-prepare-nodes.yml
+- import_playbook: 02-install-k3s.yml
+- import_playbook: 03-verify-k3s.yml
+- import_playbook: 10-monitoring-preflight.yml
+- import_playbook: 11-install-monitoring.yml
+- import_playbook: 12-verify-monitoring.yml
+- import_playbook: 20-postgresql-preflight.yml
+- import_playbook: 21-install-cloudnativepg.yml
+- import_playbook: 22-deploy-postgresql-cluster.yml
+- import_playbook: 23-verify-postgresql.yml

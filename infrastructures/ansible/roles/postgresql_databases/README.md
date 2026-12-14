@@ -1,0 +1,3 @@
+# PostgreSQL databases role
+
+This explicitly invoked role validates the non-secret catalog, creates cryptographically random credential Secrets only when absent, records password recovery fields in the local Stage credential file, and reconciles native CloudNativePG `DatabaseRole` and `Database` resources. The CloudNativePG Database API declares databases, schemas, owners, and extensions. The role also checks each declared extension on the live primary and creates it only when absent because CR status alone is not sufficient live-state proof after a primary change. An idempotent `psql` operation owns table, sequence, and default privileges because the CRD has no grant model. Credentials remain under `no_log`.

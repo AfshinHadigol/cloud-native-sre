@@ -1,0 +1,14 @@
+{{- if and .Values.monitoring.enabled .Values.monitoring.dashboard.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-dashboard" (include "generic-application.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    grafana_dashboard: "1"
+    {{- include "generic-application.labels" . | nindent 4 }}
+  annotations:
+    grafana_folder: {{ .Values.monitoring.dashboard.folder | quote }}
+data:
+  dashboard.json: |-
+    {{- .Values.monitoring.dashboard.json | nindent 4 }}
+{{- end }}

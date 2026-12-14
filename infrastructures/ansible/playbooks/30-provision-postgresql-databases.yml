@@ -1,0 +1,10 @@
+---
+- name: Reconcile the reviewed PostgreSQL database catalog
+  hosts: k3s_initial_server
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+    - ../../platform/postgresql/databases/stage.yml
+  roles:
+    - postgresql_databases

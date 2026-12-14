@@ -1,0 +1,21 @@
+# Copy to .runtime/stage/stage.tfvars and select values from your ArvanCloud account.
+environment             = "stage"
+instance_name_prefix    = "stage-k3s"
+instance_count          = 3
+region                  = "replace-with-region"
+availability_zone       = "replace-with-zone"
+image_id                = "00000000-0000-0000-0000-000000000000"
+flavor_id               = "replace-with-flavor"
+disk_size_gb            = 40
+instance_key_pair_name  = "replace-with-bootstrap-key"
+security_group_name     = "stage-k3s-cluster"
+ansible_user            = "ubuntu"
+controller_cidr         = "192.0.2.10/32"
+controller_egress_cidrs = ["192.0.2.10/32"]
+pod_cidr                = "10.42.0.0/16"
+service_cidr            = "10.43.0.0/16"
+
+kubernetes_api_access_cidrs = ["192.0.2.10/32"]
+
+# Add explicitly allowlisted NodePorts only when needed.
+nodeport_exposures = {}

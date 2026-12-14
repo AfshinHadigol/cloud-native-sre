@@ -1,0 +1,377 @@
+---
+- name: Read monitoring workloads, storage, and services
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    pods="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pods -o json)"
+    test "$(jq '.items | length' <<<"$pods")" -ge 8
+    test "$(jq '[.items[] | select(.status.phase != "Running" or ([.status.containerStatuses[]? | select(.ready == false)] | length) > 0)] | length' <<<"$pods")" -eq 0
+    test "$(jq '[.items[] | select(.metadata.labels["app.kubernetes.io/name"] == "prometheus-node-exporter")] | length' <<<"$pods")" -eq 3
+    test "$(jq '[.items[] | select(.metadata.labels["app.kubernetes.io/name"] == "kube-state-metrics")] | length' <<<"$pods")" -eq 1
+    pvcs="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pvc -o json)"
+    test "$(jq '.items | length' <<<"$pvcs")" -eq 3
+    test "$(jq '[.items[] | select(.status.phase == "Bound" and .spec.storageClassName == "local-path")] | length' <<<"$pvcs")" -eq 3
+    test "$(jq '[.items[] | select(.spec.resources.requests.storage == "15Gi")] | length' <<<"$pvcs")" -eq 1
+    test "$(jq '[.items[] | select(.spec.resources.requests.storage == "2Gi")] | length' <<<"$pvcs")" -eq 2
+    services="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get services -o json)"
+    test "$(jq '[.items[] | select(.metadata.name | test("grafana")) | .spec.ports[] | select(.nodePort == {{ monitoring_grafana_nodeport }})] | length' <<<"$services")" -eq 1
+    test "$(jq '[.items[] | select((.metadata.name | test("(^|-)prometheus(-operated)?$|(^|-)alertmanager(-operated)?$")) and (.spec.type != "ClusterIP"))] | length' <<<"$services")" -eq 0
+    kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pvc -o json | jq -r '.items[] | [.metadata.name,.spec.resources.requests.storage,.spec.storageClassName,.spec.volumeName,.metadata.uid,.status.phase] | @tsv'
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: monitoring_verify_components
+  changed_when: false
+
+- name: Validate Prometheus target families and DOWN count
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    service="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-prometheus -o json | jq -r '.items[0].metadata.name')"
+    path="/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${service}:9090/proxy/api/v1/targets"
+    targets="$(kubectl --kubeconfig "$kubeconfig" get --raw "$path")"
+    active="$(jq '.data.activeTargets' <<<"$targets")"
+    up="$(jq '[.[] | select(.health == "up")] | length' <<<"$active")"
+    down="$(jq '[.[] | select(.health != "up")] | length' <<<"$active")"
+    test "$down" -eq 0
+    test "$(jq '[.[] | select(.labels.job | test("apiserver"))] | length' <<<"$active")" -ge 1
+    test "$(jq '[.[] | select(.labels.job | test("coredns"))] | length' <<<"$active")" -ge 1
+    test "$(jq '[.[] | select(.labels.job == "k3s-etcd")] | length' <<<"$active")" -eq 3
+    test "$(jq '[.[] | select(.labels.job | test("node-exporter"))] | length' <<<"$active")" -eq 3
+    test "$(jq '[.[] | select(.labels.job | test("kube-state-metrics"))] | length' <<<"$active")" -ge 1
+    test "$(jq '[.[] | select(.labels.job | test("operator"))] | length' <<<"$active")" -ge 1
+    test "$(jq '[.[] | select(.labels.job | test("prometheus"))] | length' <<<"$active")" -ge 1
+    test "$(jq '[.[] | select(.labels.job | test("alertmanager"))] | length' <<<"$active")" -ge 1
+    test "$(jq '[.[] | select(.labels.job | test("grafana"))] | length' <<<"$active")" -ge 1
+    test "$(jq '[.[] | select(.labels.job == "kubelet") | select(.scrapeUrl | endswith("/metrics"))] | length' <<<"$active")" -eq 3
+    test "$(jq '[.[] | select(.labels.job == "kubelet") | select(.scrapeUrl | contains("/metrics/cadvisor"))] | length' <<<"$active")" -eq 3
+    test "$(jq '[.[] | select(.labels.job == "kubelet") | select(.scrapeUrl | contains("/metrics/probes"))] | length' <<<"$active")" -eq 3
+    test "$(jq '[.[] | select(.labels.job | test("controller-manager|scheduler|kube-proxy|kube-etcd"))] | length' <<<"$active")" -eq 0
+    jq --arg service "$service" --argjson up "$up" --argjson down "$down" '{service:$service,up:$up,down:$down,families:(group_by(.labels.job) | map({job:.[0].labels.job,count:length}))}' <<<"$active"
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: monitoring_verify_targets
+  changed_when: false
+
+- name: Validate custom Prometheus rules and steady-state alerts
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    service="$(jq -r '.service' <<<{{ monitoring_verify_targets.stdout | quote }})"
+    for attempt in $(seq 1 60); do
+      rules="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${service}:9090/proxy/api/v1/rules")"
+      catalog_ready=true
+      {% for alert in monitoring_custom_alerts %}
+      test "$(jq --arg name {{ alert | quote }} '[.data.groups[].rules[] | select(.name == $name)] | length' <<<"$rules")" -eq 1 || catalog_ready=false
+      {% endfor %}
+      {% for alert in monitoring_required_builtin_alerts %}
+      test "$(jq --arg name {{ alert | quote }} '[.data.groups[].rules[] | select(.name == $name)] | length' <<<"$rules")" -ge 1 || catalog_ready=false
+      {% endfor %}
+      firing="$(jq -r '[.data.groups[].rules[] | select(.type == "alerting") | .alerts[]? | select(.state == "firing") | .labels.alertname] | unique | sort | join(",")' <<<"$rules")"
+      if $catalog_ready && { test -z "$firing" || test "$firing" = Watchdog; }; then break; fi
+      sleep 5
+    done
+    {% for alert in monitoring_custom_alerts %}
+    test "$(jq --arg name {{ alert | quote }} '[.data.groups[].rules[] | select(.name == $name)] | length' <<<"$rules")" -eq 1
+    {% endfor %}
+    {% for alert in monitoring_required_builtin_alerts %}
+    test "$(jq --arg name {{ alert | quote }} '[.data.groups[].rules[] | select(.name == $name)] | length' <<<"$rules")" -ge 1
+    {% endfor %}
+    test -z "$firing" -o "$firing" = Watchdog
+    printf 'custom_rules=%s\nrequired_builtin_rules=%s\nfiring=%s\n' \
+      {{ monitoring_custom_alerts | length }} {{ monitoring_required_builtin_alerts | length }} "${firing:-none}"
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: monitoring_verify_rules
+  changed_when: false
+
+- name: Validate Alertmanager routing and inhibition
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    service="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-alertmanager -o json | jq -r '.items[0].metadata.name')"
+    status="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${service}:9093/proxy/api/v2/status")"
+    config="$(jq -r '.config.original' <<<"$status")"
+    for receiver in assessment-critical assessment-warning assessment-info assessment-null; do grep -Fq "name: $receiver" <<<"$config"; done
+    grep -Fq 'receiver: assessment-null' <<<"$config"
+    grep -Fq 'receiver: assessment-critical' <<<"$config"
+    grep -Fq 'receiver: assessment-warning' <<<"$config"
+    grep -Fq 'severity="critical"' <<<"$config"
+    grep -Fq 'severity="warning"' <<<"$config"
+    grep -Fq -- '- component' <<<"$config"
+    grep -Fq -- '- cluster' <<<"$config"
+    grep -Fq 'alertname="CloudNativePGNoPrimary"' <<<"$config"
+    grep -Fq 'CloudNativePGInsufficientReplicas' <<<"$config"
+    grep -Fq 'alertname="ApplicationTargetDown"' <<<"$config"
+    grep -Fq 'ApplicationHigh5xxRatio' <<<"$config"
+    grep -Fq 'ApplicationProviderErrorRatioHigh' <<<"$config"
+    grep -Fq 'ApplicationDatabaseErrors' <<<"$config"
+    grep -Fq 'ApplicationCacheHitRatioLow' <<<"$config"
+    printf 'receivers=4\nrouting=valid\ninhibition=valid\nexternal_transport=not-configured\n'
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: monitoring_verify_alertmanager
+  changed_when: false
+
+- name: Query Grafana catalog without exposing credentials
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    password="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get secret {{ monitoring_grafana_secret }} -o jsonpath='{.data.admin-password}' | base64 --decode)"
+    base="http://{{ k3s_initial_address }}:{{ monitoring_grafana_nodeport }}"
+    folders="$(curl --max-time 20 -fsS -u "admin:$password" "$base/api/search?type=dash-folder")"
+    dashboards="$(curl --max-time 20 -fsS -u "admin:$password" "$base/api/search?type=dash-db")"
+    jq -n --argjson folders "$folders" --argjson dashboards "$dashboards" '{folders:[$folders[]|{title,uid}],dashboards:[$dashboards[]|{title,uid,folderTitle}]}'
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: monitoring_grafana_catalog_protected
+  changed_when: false
+  no_log: true
+
+- name: Publish the sanitized Grafana catalog
+  ansible.builtin.set_fact:
+    monitoring_grafana_catalog: "{{ monitoring_grafana_catalog_protected.stdout | from_json }}"
+
+- name: Require the intended platform Grafana catalog and globally unique dashboard UIDs
+  ansible.builtin.assert:
+    that:
+      - monitoring_folders | difference(monitoring_grafana_catalog.folders | map(attribute='title') | list) | length == 0
+      - monitoring_dashboard_uids | difference(monitoring_grafana_catalog.dashboards | map(attribute='uid') | list) | length == 0
+      - monitoring_grafana_catalog.dashboards | map(attribute='uid') | unique | length == monitoring_grafana_catalog.dashboards | length
+      - monitoring_grafana_catalog.dashboards | selectattr('title', 'search', '/') | list | length == 0
+
+- name: Validate every curated dashboard expression against live Prometheus
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ k3s_repository_root }}/ansible/roles/monitoring_verify/files/verify-dashboard-promql.py"
+      - --kubeconfig
+      - "{{ k3s_kubeconfig_materialized_path }}"
+      - --dashboard-dir
+      - "{{ k3s_repository_root }}/platform/monitoring/dashboards"
+      - --namespace
+      - "{{ monitoring_namespace }}"
+      - --service
+      - "{{ (monitoring_verify_targets.stdout | from_json).service }}"
+  delegate_to: localhost
+  become: false
+  register: monitoring_verify_promql
+  changed_when: false
+
+- name: Run controlled routing and inhibition smoke alerts when explicitly requested
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    cleanup() { kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} delete prometheusrule monitoring-pipeline-smoke-test --ignore-not-found >/dev/null; }
+    trap cleanup EXIT
+    kubectl --kubeconfig "$kubeconfig" apply -f - >/dev/null <<'EOF'
+    apiVersion: monitoring.coreos.com/v1
+    kind: PrometheusRule
+    metadata:
+      name: monitoring-pipeline-smoke-test
+      namespace: monitoring
+    spec:
+      groups:
+        - name: monitoring-pipeline-smoke-test
+          rules:
+            - alert: MonitoringPipelineWarningSmokeTest
+              expr: vector(1)
+              for: 0m
+              labels:
+                severity: warning
+                team: sre
+                environment: stage
+                component: monitoring
+                namespace: monitoring
+                service: smoke-test
+                cluster: stage-k3s
+              annotations:
+                summary: Monitoring pipeline smoke test
+                description: Temporary controlled alert for pipeline validation.
+            - alert: MonitoringPipelineInfoSmokeTest
+              expr: vector(1)
+              for: 0m
+              labels:
+                severity: info
+                team: sre
+                environment: stage
+                component: monitoring-info
+                namespace: monitoring
+                service: smoke-test-info
+                cluster: stage-k3s
+              annotations:
+                summary: Monitoring info smoke test
+                description: Temporary controlled info alert for pipeline validation.
+    EOF
+    prometheus="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-prometheus -o json | jq -r '.items[0].metadata.name')"
+    alertmanager="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-alertmanager -o json | jq -r '.items[0].metadata.name')"
+    prom_path="/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${prometheus}:9090/proxy/api/v1/rules"
+    am_path="/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${alertmanager}:9093/proxy/api/v2/alerts/groups"
+    for attempt in $(seq 1 60); do
+      rules="$(kubectl --kubeconfig "$kubeconfig" get --raw "$prom_path")"
+      groups="$(kubectl --kubeconfig "$kubeconfig" get --raw "$am_path")"
+      firing="$(jq '[.data.groups[].rules[] | select(.name == "MonitoringPipelineWarningSmokeTest") | .alerts[]? | select(.state == "firing")] | length' <<<"$rules")"
+      routed="$(jq '[.[] | select(.receiver.name == "assessment-warning") | .alerts[] | select(.labels.alertname == "MonitoringPipelineWarningSmokeTest" and .status.state == "active")] | length' <<<"$groups")"
+      info_firing="$(jq '[.data.groups[].rules[] | select(.name == "MonitoringPipelineInfoSmokeTest") | .alerts[]? | select(.state == "firing")] | length' <<<"$rules")"
+      info_routed="$(jq '[.[] | select(.receiver.name == "assessment-info") | .alerts[] | select(.labels.alertname == "MonitoringPipelineInfoSmokeTest" and .status.state == "active")] | length' <<<"$groups")"
+      if test "$firing" -ge 1 -a "$routed" -ge 1 -a "$info_firing" -ge 1 -a "$info_routed" -ge 1; then break; fi
+      sleep 5
+    done
+    test "$firing" -ge 1
+    test "$routed" -ge 1
+    test "$info_firing" -ge 1
+    test "$info_routed" -ge 1
+    kubectl --kubeconfig "$kubeconfig" apply -f - >/dev/null <<'EOF'
+    apiVersion: monitoring.coreos.com/v1
+    kind: PrometheusRule
+    metadata:
+      name: monitoring-pipeline-smoke-test
+      namespace: monitoring
+    spec:
+      groups:
+        - name: monitoring-pipeline-smoke-test
+          rules:
+            - alert: MonitoringPipelineWarningSmokeTest
+              expr: vector(1)
+              for: 0m
+              labels: {severity: warning, team: sre, environment: stage, component: monitoring, namespace: monitoring, service: smoke-test, cluster: stage-k3s}
+              annotations: {summary: Monitoring warning smoke test, description: Temporary controlled warning alert.}
+            - alert: MonitoringPipelineCriticalSmokeTest
+              expr: vector(1)
+              for: 0m
+              labels: {severity: critical, team: sre, environment: stage, component: monitoring, namespace: monitoring, service: smoke-test, cluster: stage-k3s}
+              annotations: {summary: Monitoring critical smoke test, description: Temporary controlled critical alert.}
+            - alert: MonitoringPipelineInfoSmokeTest
+              expr: vector(1)
+              for: 0m
+              labels: {severity: info, team: sre, environment: stage, component: monitoring-info, namespace: monitoring, service: smoke-test-info, cluster: stage-k3s}
+              annotations: {summary: Monitoring info smoke test, description: Temporary controlled info alert.}
+    EOF
+    for attempt in $(seq 1 60); do
+      rules="$(kubectl --kubeconfig "$kubeconfig" get --raw "$prom_path")"
+      groups="$(kubectl --kubeconfig "$kubeconfig" get --raw "$am_path")"
+      critical_firing="$(jq '[.data.groups[].rules[] | select(.name == "MonitoringPipelineCriticalSmokeTest") | .alerts[]? | select(.state == "firing")] | length' <<<"$rules")"
+      critical_routed="$(jq '[.[] | select(.receiver.name == "assessment-critical") | .alerts[] | select(.labels.alertname == "MonitoringPipelineCriticalSmokeTest" and .status.state == "active")] | length' <<<"$groups")"
+      warning_inhibited="$(jq '[.[] | .alerts[] | select(.labels.alertname == "MonitoringPipelineWarningSmokeTest" and .status.state == "suppressed" and (.status.inhibitedBy | length) > 0)] | length' <<<"$groups")"
+      if test "$critical_firing" -ge 1 -a "$critical_routed" -ge 1 -a "$warning_inhibited" -ge 1; then break; fi
+      sleep 5
+    done
+    test "$critical_firing" -ge 1
+    test "$critical_routed" -ge 1
+    test "$warning_inhibited" -ge 1
+    cleanup
+    trap - EXIT
+    for attempt in $(seq 1 60); do
+      rules="$(kubectl --kubeconfig "$kubeconfig" get --raw "$prom_path")"
+      groups="$(kubectl --kubeconfig "$kubeconfig" get --raw "$am_path")"
+      loaded="$(jq '[.data.groups[].rules[] | select(.name | test("^MonitoringPipeline(Warning|Critical|Info)SmokeTest$"))] | length' <<<"$rules")"
+      active="$(jq '[.[] | .alerts[] | select(.labels.alertname | test("^MonitoringPipeline(Warning|Critical|Info)SmokeTest$"))] | length' <<<"$groups")"
+      if test "$loaded" -eq 0 -a "$active" -eq 0; then break; fi
+      sleep 5
+    done
+    test "$loaded" -eq 0
+    test "$active" -eq 0
+    test -z "$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get prometheusrule monitoring-pipeline-smoke-test -o name --ignore-not-found)"
+    printf 'warning_loaded=true\nwarning_receiver=assessment-warning\ncritical_loaded=true\ncritical_receiver=assessment-critical\ninfo_loaded=true\ninfo_receiver=assessment-info\ninhibition=verified\nremoved=true\nresolved=true\ntemporary_resources=0\n'
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: monitoring_smoke_result
+  changed_when: true
+  when: monitoring_run_smoke_test | default(false) | bool
+
+- name: Record PVC identities before controlled recovery tests
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig, "{{ k3s_kubeconfig_materialized_path }}", -n, "{{ monitoring_namespace }}", get, pvc, -o, json]
+  delegate_to: localhost
+  become: false
+  register: monitoring_recovery_pvcs_before
+  changed_when: false
+  when: monitoring_run_recovery_tests | default(false) | bool
+
+- name: Run sequential monitoring Pod recovery tests
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    selector={{ item.selector | quote }}
+    pods="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pods -l "$selector" -o json)"
+    old_name="$(jq -r '.items | sort_by(.metadata.name) | .[0].metadata.name' <<<"$pods")"
+    old_uid="$(jq -r '.items | sort_by(.metadata.name) | .[0].metadata.uid' <<<"$pods")"
+    old_node="$(jq -r '.items | sort_by(.metadata.name) | .[0].spec.nodeName' <<<"$pods")"
+    start="$(date +%s)"
+    kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} delete pod "$old_name" --wait=false >/dev/null
+    for attempt in $(seq 1 180); do
+      pods="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pods -l "$selector" -o json)"
+      new="$(jq -r --arg uid "$old_uid" --arg node "$old_node" --argjson same_node {{ item.same_node | bool | lower }} '[.items[] | select(.metadata.uid != $uid and (($same_node == false) or (.spec.nodeName == $node)) and .status.phase == "Running" and ([.status.containerStatuses[]? | select(.ready == false)] | length) == 0)] | sort_by(.metadata.creationTimestamp) | last // empty | [.metadata.name,.metadata.uid] | @tsv' <<<"$pods")"
+      if test -n "$new"; then break; fi
+      sleep 5
+    done
+    test -n "$new"
+    new_name="$(cut -f1 <<<"$new")"
+    new_uid="$(cut -f2 <<<"$new")"
+    test "$new_uid" != "$old_uid"
+    prometheus="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-prometheus -o json | jq -r '.items[0].metadata.name')"
+    for attempt in $(seq 1 60); do
+      if targets="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${prometheus}:9090/proxy/api/v1/targets" 2>/dev/null)"; then
+        family_up="$(jq --arg regex {{ item.job_regex | quote }} '[.data.activeTargets[] | select(.health == "up" and (.labels.job | test($regex)))] | length' <<<"$targets")"
+        if test "$family_up" -ge {{ item.min_up }}; then break; fi
+      fi
+      sleep 5
+    done
+    test "$family_up" -ge {{ item.min_up }}
+    duration="$(( $(date +%s) - start ))"
+    printf '%s\t%s\t%s\t%s\t%s\ttarget=UP\n' {{ item.name | quote }} "$old_uid" "$new_uid" "$new_name" "$duration"
+  args:
+    executable: /bin/bash
+  loop:
+    - {name: node-exporter, selector: "app.kubernetes.io/name=prometheus-node-exporter", job_regex: "node-exporter", min_up: 3, same_node: true}
+    - {name: kube-state-metrics, selector: "app.kubernetes.io/name=kube-state-metrics", job_regex: "kube-state-metrics", min_up: 1, same_node: false}
+    - {name: grafana, selector: "app.kubernetes.io/name=grafana", job_regex: "grafana", min_up: 1, same_node: true}
+    - {name: prometheus, selector: "app.kubernetes.io/name=prometheus", job_regex: "prometheus$", min_up: 1, same_node: true}
+    - {name: alertmanager, selector: "app.kubernetes.io/name=alertmanager", job_regex: "alertmanager", min_up: 1, same_node: true}
+  delegate_to: localhost
+  become: false
+  register: monitoring_recovery_results
+  changed_when: true
+  when: monitoring_run_recovery_tests | default(false) | bool
+
+- name: Require PVC identities and Grafana catalog stable after recovery
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    before={{ (monitoring_recovery_pvcs_before.stdout | from_json)['items'] | map(attribute='metadata.uid') | sort | join(',') | quote }}
+    after="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get pvc -o json | jq -r '[.items[].metadata.uid] | sort | join(",")')"
+    test "$before" = "$after"
+    test "$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get configmap -l grafana_dashboard=1 -o json | jq '.items | length')" -eq {{ monitoring_dashboard_uids | length }}
+    password="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get secret {{ monitoring_grafana_secret }} -o jsonpath='{.data.admin-password}' | base64 --decode)"
+    dashboards="$(curl --max-time 20 -fsS -u "admin:$password" http://{{ k3s_initial_address }}:{{ monitoring_grafana_nodeport }}/api/search?type=dash-db)"
+    test "$(jq 'length' <<<"$dashboards")" -eq {{ monitoring_dashboard_uids | length }}
+    printf 'pvc_uids_stable=true\ndashboards_provisioned=%s\ngrafana_catalog_stable=true\n' {{ monitoring_dashboard_uids | length }}
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: monitoring_recovery_stability
+  changed_when: false
+  when: monitoring_run_recovery_tests | default(false) | bool
+
+- name: Report concise monitoring verification status
+  ansible.builtin.debug:
+    msg:
+      chart: "kube-prometheus-stack {{ monitoring_chart_version }}"
+      targets: "{{ monitoring_verify_targets.stdout | from_json }}"
+      rules: "{{ monitoring_verify_rules.stdout_lines }}"
+      folders: "{{ monitoring_grafana_catalog.folders | map(attribute='title') | list }}"
+      dashboards: "{{ monitoring_grafana_catalog.dashboards | map(attribute='uid') | list }}"
+      promql: "{{ monitoring_verify_promql.stdout | from_json }}"
+      changed_contract: 0

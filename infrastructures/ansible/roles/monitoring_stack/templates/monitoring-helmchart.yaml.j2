@@ -1,0 +1,13 @@
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: {{ monitoring_release }}
+  namespace: kube-system
+spec:
+  chart: {{ monitoring_chart_url }}
+  version: {{ monitoring_chart_version | quote }}
+  targetNamespace: {{ monitoring_namespace }}
+  createNamespace: true
+  failurePolicy: abort
+  backOffLimit: 5
+  timeout: 15m0s

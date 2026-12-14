@@ -1,0 +1,33 @@
+---
+monitoring_chart_name: kube-prometheus-stack
+monitoring_chart_version: "85.0.1"
+monitoring_chart_app_version: "v0.90.1"
+monitoring_chart_url: "https://github.com/prometheus-community/helm-charts/releases/download/kube-prometheus-stack-85.0.1/kube-prometheus-stack-85.0.1.tgz"
+monitoring_chart_sha256: "618e9ba12a25a99ece320455ceacfa3f4d6fcb7cc8797d3202442e54b319fe4f"
+monitoring_namespace: monitoring
+monitoring_release: kube-prometheus-stack
+monitoring_runtime_dir: "{{ k3s_repository_root }}/.runtime/stage/monitoring"
+monitoring_grafana_secret: grafana-admin
+monitoring_grafana_nodeport: 30300
+monitoring_grafana_password_field: GRAFANA_ADMIN_PASSWORD_B64
+monitoring_prometheus_storage: 15Gi
+monitoring_grafana_storage: 2Gi
+monitoring_alertmanager_storage: 2Gi
+monitoring_runbook_base_url: "{{ lookup('ansible.builtin.env', 'SRE_MONITORING_RUNBOOK_URL') | default('platform/monitoring/runbooks/platform-alerts.md', true) }}"
+monitoring_dashboards:
+  - {uid: k3s-reliability, file: k3s-reliability-capacity.json, folder: "00 — SRE Overview"}
+  - {uid: k3s-cluster, file: k3s-cluster-overview.json, folder: "01 — Kubernetes"}
+  - {uid: k8s-apiserver, file: kubernetes-api-server.json, folder: "01 — Kubernetes"}
+  - {uid: k8s-workloads, file: kubernetes-workload-reliability.json, folder: "01 — Kubernetes"}
+  - {uid: k8s-namespaces, file: kubernetes-namespace-resources.json, folder: "01 — Kubernetes"}
+  - {uid: node-nodes, file: node-exporter-nodes.json, folder: "02 — Nodes"}
+  - {uid: node-use-cluster, file: node-exporter-use-cluster.json, folder: "02 — Nodes"}
+  - {uid: node-use-node, file: node-exporter-use-node.json, folder: "02 — Nodes"}
+  - {uid: etcd-cluster, file: etcd.json, folder: "03 — Control Plane & etcd"}
+  - {uid: k3s-control-plane, file: k3s-control-plane-health.json, folder: "03 — Control Plane & etcd"}
+  - {uid: coredns-k3s, file: coredns.json, folder: "04 — Networking & DNS"}
+  - {uid: k8s-network, file: kubernetes-networking.json, folder: "04 — Networking & DNS"}
+  - {uid: k8s-pv, file: kubernetes-persistent-volumes.json, folder: "05 — Storage"}
+  - {uid: prometheus-overview, file: prometheus-overview.json, folder: "06 — Monitoring Stack"}
+  - {uid: alertmanager-overview, file: alertmanager-overview.json, folder: "06 — Monitoring Stack"}
+  - {uid: grafana-overview, file: grafana-overview.json, folder: "06 — Monitoring Stack"}

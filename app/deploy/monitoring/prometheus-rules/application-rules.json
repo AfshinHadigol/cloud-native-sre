@@ -1,0 +1,59 @@
+{
+  "groups": [
+    {
+      "name": "ip-country-api.stage-alerts",
+      "interval": "30s",
+      "rules": [
+        {
+          "alert": "ApplicationTargetDown",
+          "expr": "count(up{namespace=\"ip-country-api\",service=\"ip-country-api-ip-country-api\"} == 1) < 3",
+          "for": "2m",
+          "labels": {"severity": "critical", "team": "sre", "environment": "stage", "component": "ip-country-api", "namespace": "ip-country-api", "dashboard_uid": "ip-country-api-overview"},
+          "annotations": {"summary": "IP Country API scrape target is down", "description": "Fewer than three IP Country API targets have been UP for two minutes.", "runbook_url": "docs/observability.md#application-target-down", "dashboard": "ip-country-api-overview"}
+        },
+        {
+          "alert": "ApplicationReplicasUnavailable",
+          "expr": "kube_deployment_status_replicas_available{namespace=\"ip-country-api\",deployment=\"ip-country-api-ip-country-api\"} < kube_deployment_spec_replicas{namespace=\"ip-country-api\",deployment=\"ip-country-api-ip-country-api\"}",
+          "for": "5m",
+          "labels": {"severity": "critical", "team": "sre", "environment": "stage", "component": "ip-country-api", "namespace": "ip-country-api", "dashboard_uid": "ip-country-api-overview"},
+          "annotations": {"summary": "IP Country API replicas are unavailable", "description": "Available application replicas have remained below the desired count for five minutes.", "runbook_url": "docs/observability.md#application-replicas-unavailable", "dashboard": "ip-country-api-overview"}
+        },
+        {
+          "alert": "ApplicationHigh5xxRatio",
+          "expr": "sum(increase(ip_country_http_requests_total{namespace=\"ip-country-api\"}[5m])) >= 20 and sum(increase(ip_country_http_requests_total{namespace=\"ip-country-api\",status_code=~\"5..\"}[5m])) / sum(increase(ip_country_http_requests_total{namespace=\"ip-country-api\"}[5m])) > 0.05",
+          "for": "5m",
+          "labels": {"severity": "warning", "team": "sre", "environment": "stage", "component": "ip-country-api", "namespace": "ip-country-api", "dashboard_uid": "ip-country-api-overview"},
+          "annotations": {"summary": "IP Country API 5xx ratio is high", "description": "More than five percent of at least twenty recent requests returned 5xx for five minutes.", "runbook_url": "docs/observability.md#application-high-5xx-ratio", "dashboard": "ip-country-api-overview"}
+        },
+        {
+          "alert": "ApplicationHighLatency",
+          "expr": "sum(increase(ip_country_http_requests_total{namespace=\"ip-country-api\"}[10m])) >= 20 and histogram_quantile(0.95, sum by (le) (rate(ip_country_http_request_duration_seconds_bucket{namespace=\"ip-country-api\"}[5m]))) > 1",
+          "for": "10m",
+          "labels": {"severity": "warning", "team": "sre", "environment": "stage", "component": "ip-country-api", "namespace": "ip-country-api", "dashboard_uid": "ip-country-api-overview"},
+          "annotations": {"summary": "IP Country API p95 latency is high", "description": "P95 HTTP latency exceeded one second with sufficient request volume for ten minutes.", "runbook_url": "docs/observability.md#application-high-latency", "dashboard": "ip-country-api-overview"}
+        },
+        {
+          "alert": "ApplicationProviderErrorRatioHigh",
+          "expr": "sum(increase(ip_country_provider_requests_total{namespace=\"ip-country-api\"}[5m])) >= 10 and sum(increase(ip_country_provider_errors_total{namespace=\"ip-country-api\"}[5m])) / sum(increase(ip_country_provider_requests_total{namespace=\"ip-country-api\"}[5m])) > 0.05",
+          "for": "5m",
+          "labels": {"severity": "warning", "team": "sre", "environment": "stage", "component": "ip-country-api", "namespace": "ip-country-api", "dashboard_uid": "ip-country-api-overview"},
+          "annotations": {"summary": "IP Country API provider error ratio is high", "description": "Provider errors exceeded five percent after at least ten provider calls for five minutes.", "runbook_url": "docs/observability.md#application-provider-errors", "dashboard": "ip-country-api-overview"}
+        },
+        {
+          "alert": "ApplicationDatabaseErrors",
+          "expr": "sum(increase(ip_country_database_errors_total{namespace=\"ip-country-api\"}[5m])) > 2",
+          "for": "5m",
+          "labels": {"severity": "warning", "team": "sre", "environment": "stage", "component": "ip-country-api", "namespace": "ip-country-api", "dashboard_uid": "ip-country-api-overview"},
+          "annotations": {"summary": "IP Country API database errors are sustained", "description": "The application observed more than two database errors per five-minute window for five minutes.", "runbook_url": "docs/observability.md#application-database-errors", "dashboard": "ip-country-api-overview"}
+        },
+        {
+          "alert": "ApplicationCacheHitRatioLow",
+          "expr": "sum(increase(ip_country_lookup_total{namespace=\"ip-country-api\",result=\"success\"}[15m])) >= 20 and sum(increase(ip_country_lookup_total{namespace=\"ip-country-api\",source=\"database\",result=\"success\"}[15m])) / sum(increase(ip_country_lookup_total{namespace=\"ip-country-api\",result=\"success\"}[15m])) < 0.6",
+          "for": "15m",
+          "labels": {"severity": "info", "team": "sre", "environment": "stage", "component": "ip-country-api", "namespace": "ip-country-api", "dashboard_uid": "ip-country-api-overview"},
+          "annotations": {"summary": "IP Country API cache hit ratio is low", "description": "The cache hit ratio remained below sixty percent after at least twenty lookups for fifteen minutes.", "runbook_url": "docs/observability.md#application-cache-hit-ratio-low", "dashboard": "ip-country-api-overview"}
+        }
+      ]
+    }
+  ]
+}

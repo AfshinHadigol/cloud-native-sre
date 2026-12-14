@@ -1,0 +1,52 @@
+---
+- name: Require an explicit non-empty reviewed database catalog
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == groups['k3s_initial_server'][0]
+      - postgresql_databases is sequence
+      - postgresql_databases | length > 0
+      - postgresql_databases | map(attribute='name') | unique | length == postgresql_databases | length
+      - postgresql_databases | map(attribute='owner_role') | list | intersect(postgresql_databases | map(attribute='migration_role') | list) | length == 0
+      - postgresql_databases | map(attribute='owner_role') | list | intersect(postgresql_databases | map(attribute='runtime_role') | list) | length == 0
+      - postgresql_databases | map(attribute='migration_role') | list | intersect(postgresql_databases | map(attribute='runtime_role') | list) | length == 0
+
+- name: Validate every catalog entry
+  ansible.builtin.assert:
+    that:
+      - item.name is match(postgresql_sql_identifier_pattern)
+      - item.owner_role is match(postgresql_sql_identifier_pattern)
+      - item.migration_role is match(postgresql_sql_identifier_pattern)
+      - item.runtime_role is match(postgresql_sql_identifier_pattern)
+      - item.schema is match(postgresql_sql_identifier_pattern)
+      - item.owner_secret_name is match(postgresql_secret_name_pattern)
+      - item.migration_secret_name is match(postgresql_secret_name_pattern)
+      - item.runtime_secret_name is match(postgresql_secret_name_pattern)
+      - item.connection.service == postgresql_cluster_name + '-rw'
+      - item.connection.port == 5432
+      - item.connection.sslmode == 'require'
+      - item.runtime_privileges | sort == ['DELETE', 'INSERT', 'SELECT', 'UPDATE']
+      - item.extensions | difference(['pg_stat_statements']) | length == 0
+      - item.application_handoff.target_namespace | length > 0
+    quiet: true
+  loop: "{{ postgresql_databases }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Create protected PostgreSQL runtime directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ postgresql_runtime_dir }}"
+    - "{{ postgresql_backup_dir }}"
+  delegate_to: localhost
+  become: false
+
+- name: Reconcile each declarative database definition
+  ansible.builtin.include_tasks: database.yml
+  loop: "{{ postgresql_databases }}"
+  loop_control:
+    loop_var: postgresql_database
+    label: "{{ postgresql_database.name }}"
+

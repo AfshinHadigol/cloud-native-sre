@@ -1,0 +1,413 @@
+---
+- name: Require operator registry settings
+  ansible.builtin.assert:
+    that:
+      - app_delivery_registry | length > 0
+      - app_delivery_registry_project is match('^[a-z0-9._/-]+$')
+      - app_delivery_gitlab_url is match('^https://')
+      - app_delivery_registry_ca_source | length > 0
+
+- name: Require execution from the inventory-selected initial server
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == groups['k3s_initial_server'][0]
+
+- name: Load the private Registry CA for node trust reconciliation
+  ansible.builtin.slurp:
+    src: "{{ app_delivery_registry_ca_source }}"
+  delegate_to: localhost
+  become: true
+  register: app_delivery_registry_ca_source_content
+  no_log: true
+  tags: [registry_ca]
+
+- name: Install the private Registry CA on every K3s node
+  ansible.builtin.copy:
+    content: "{{ app_delivery_registry_ca_source_content.content | b64decode }}"
+    dest: "{{ app_delivery_registry_node_ca }}"
+    owner: root
+    group: root
+    mode: "0644"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['k3s_cluster'] }}"
+  register: app_delivery_registry_ca_install
+  tags: [registry_ca]
+
+- name: Refresh node CA stores when the Registry CA changes
+  ansible.builtin.command: update-ca-certificates
+  delegate_to: "{{ item.item }}"
+  loop: "{{ app_delivery_registry_ca_install.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.changed
+  tags: [registry_ca]
+
+- name: Restart K3s after a Registry CA change
+  ansible.builtin.systemd_service:
+    name: k3s
+    state: restarted
+  delegate_to: "{{ item.item }}"
+  loop: "{{ app_delivery_registry_ca_install.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.changed
+  tags: [registry_ca]
+
+- name: Wait for every K3s node after Registry trust reconciliation
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ k3s_kubeconfig_materialized_path }}"
+      - wait
+      - --for=condition=Ready
+      - nodes
+      - --all
+      - --timeout=180s
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  when: app_delivery_registry_ca_install is changed
+  tags: [registry_ca]
+
+- name: Verify trusted Registry TLS from every K3s node
+  ansible.builtin.uri:
+    url: "https://{{ app_delivery_registry }}/v2/"
+    method: GET
+    status_code: 401
+    validate_certs: true
+    return_content: false
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['k3s_cluster'] }}"
+  tags: [registry_ca]
+
+- name: Create the protected application-delivery runtime directory
+  ansible.builtin.file:
+    path: "{{ app_delivery_runtime_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+- name: Materialize the private GitLab CA for Registry verification
+  ansible.builtin.copy:
+    src: "{{ app_delivery_registry_ca_source }}"
+    dest: "{{ app_delivery_registry_ca }}"
+    remote_src: true
+    mode: "0644"
+  delegate_to: localhost
+  become: true
+
+- name: Verify protected administrative inputs
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ k3s_kubeconfig_materialized_path }}"
+    - "{{ k3s_stage_secrets_path }}"
+    - "{{ app_delivery_registry_ca }}"
+  delegate_to: localhost
+  become: false
+  register: app_delivery_protected_inputs
+
+- name: Require protected inputs and modes
+  ansible.builtin.assert:
+    that:
+      - app_delivery_protected_inputs.results | map(attribute='stat.exists') | unique | list == [true]
+      - app_delivery_protected_inputs.results[0].stat.mode == '0600'
+      - app_delivery_protected_inputs.results[1].stat.mode == '0600'
+
+- name: Render non-secret application-delivery resources
+  ansible.builtin.template:
+    src: "{{ item }}.yaml.j2"
+    dest: "{{ app_delivery_runtime_dir }}/{{ item }}.yaml"
+    mode: "0600"
+  loop:
+    - namespace
+    - deployer-serviceaccount
+    - deployer-token-secret
+    - deployer-role
+    - deployer-rolebinding
+  delegate_to: localhost
+  become: false
+  register: app_delivery_public_templates
+
+- name: Apply non-secret application-delivery resources
+  ansible.builtin.shell: |
+    set -euo pipefail
+    output="$(kubectl --kubeconfig {{ k3s_kubeconfig_materialized_path | quote }} apply -f {{ (app_delivery_runtime_dir + '/' + item + '.yaml') | quote }})"
+    case "$output" in
+      *created|*configured) printf 'changed=true\n' ;;
+      *unchanged) printf 'changed=false\n' ;;
+      *) exit 1 ;;
+    esac
+  args:
+    executable: /bin/bash
+  loop:
+    - namespace
+    - deployer-serviceaccount
+    - deployer-token-secret
+    - deployer-role
+    - deployer-rolebinding
+  delegate_to: localhost
+  become: false
+  register: app_delivery_public_apply
+  changed_when: "'changed=true' in app_delivery_public_apply.stdout"
+
+- name: Load the read-only application Registry credential without exposing it
+  ansible.builtin.shell: |
+    set -euo pipefail
+    read_field() {
+      awk -F= -v key="$1" '$1 == key {sub(/^[^=]*=/, ""); print; found=1; exit} END {if (!found) exit 1}' {{ k3s_stage_secrets_path | quote }}
+    }
+    username="$(read_field {{ app_delivery_registry_username_field | quote }} | base64 --decode)"
+    token="$(read_field {{ app_delivery_registry_token_field | quote }} | base64 --decode)"
+    test -n "$username"
+    test -n "$token"
+    auth="$(printf '%s:%s' "$username" "$token" | base64 -w0)"
+    jq -cn --arg registry {{ app_delivery_registry | quote }} --arg username "$username" --arg token "$token" --arg auth "$auth" \
+      '{auths:{($registry):{username:$username,password:$token,auth:$auth}}}' | base64 -w0
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: app_delivery_registry_dockerconfig_protected
+  changed_when: false
+  no_log: true
+
+- name: Retain the protected Registry configuration for Secret rendering
+  ansible.builtin.set_fact:
+    app_delivery_registry_dockerconfigjson_b64: "{{ app_delivery_registry_dockerconfig_protected.stdout }}"
+  no_log: true
+
+- name: Render the protected Registry pull Secret
+  ansible.builtin.template:
+    src: registry-pull-secret.yaml.j2
+    dest: "{{ app_delivery_runtime_dir }}/registry-pull-secret.yaml"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  register: app_delivery_registry_template
+  no_log: true
+
+- name: Apply the protected Registry pull Secret
+  ansible.builtin.shell: |
+    set -euo pipefail
+    output="$(kubectl --kubeconfig {{ k3s_kubeconfig_materialized_path | quote }} apply -f {{ (app_delivery_runtime_dir + '/registry-pull-secret.yaml') | quote }})"
+    case "$output" in
+      *created|*configured) printf 'changed=true\n' ;;
+      *unchanged) printf 'changed=false\n' ;;
+      *) exit 1 ;;
+    esac
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: app_delivery_registry_apply
+  changed_when: "'changed=true' in app_delivery_registry_apply.stdout"
+  no_log: true
+
+- name: Verify bounded read-only Registry authentication
+  ansible.builtin.shell: |
+    set -euo pipefail
+    read_field() {
+      awk -F= -v key="$1" '$1 == key {sub(/^[^=]*=/, ""); print; found=1; exit} END {if (!found) exit 1}' {{ k3s_stage_secrets_path | quote }}
+    }
+    username="$(read_field {{ app_delivery_registry_username_field | quote }} | base64 --decode)"
+    token="$(read_field {{ app_delivery_registry_token_field | quote }} | base64 --decode)"
+    bearer="$(curl --noproxy '*' --cacert {{ app_delivery_registry_ca | quote }} -fsS -u "$username:$token" \
+      --get --data-urlencode service=container_registry --data-urlencode scope=repository:{{ app_delivery_registry_project }}:pull \
+      {{ (app_delivery_gitlab_url ~ '/jwt/auth') | quote }} | jq -r '.token // empty')"
+    test -n "$bearer"
+    code="$(curl --noproxy '*' --cacert {{ app_delivery_registry_ca | quote }} -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $bearer" https://{{ app_delivery_registry }}/v2/)"
+    test "$code" = 200
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  no_log: true
+
+- name: Wait for the stable ServiceAccount token
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ k3s_kubeconfig_materialized_path }}"
+      - -n
+      - "{{ app_delivery_namespace }}"
+      - get
+      - secret
+      - "{{ app_delivery_token_secret }}"
+      - -o
+      - jsonpath={.data.token}
+  delegate_to: localhost
+  become: false
+  register: app_delivery_service_account_token_protected
+  changed_when: false
+  retries: 30
+  delay: 2
+  until: app_delivery_service_account_token_protected.stdout | length > 0
+  no_log: true
+
+- name: Reconcile the restricted kubeconfig without exposing its content
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    output={{ app_delivery_kubeconfig_path | quote }}
+    admin="$(kubectl --kubeconfig "$kubeconfig" config view --raw -o json)"
+    current="$(jq -r '."current-context"' <<<"$admin")"
+    cluster_name="$(jq -r --arg current "$current" '.contexts[] | select(.name == $current) | .context.cluster' <<<"$admin")"
+    server="$(jq -r --arg cluster "$cluster_name" '.clusters[] | select(.name == $cluster) | .cluster.server' <<<"$admin")"
+    ca_data="$(jq -r --arg cluster "$cluster_name" '.clusters[] | select(.name == $cluster) | .cluster["certificate-authority-data"]' <<<"$admin")"
+    token="$(printf '%s' {{ app_delivery_service_account_token_protected.stdout | quote }} | base64 --decode)"
+    desired="$(jq -cn --arg server "$server" --arg ca "$ca_data" --arg token "$token" --arg namespace {{ app_delivery_namespace | quote }} --arg user {{ app_delivery_service_account | quote }} \
+      '{apiVersion:"v1",kind:"Config",clusters:[{name:"stage",cluster:{server:$server,"certificate-authority-data":$ca}}],users:[{name:$user,user:{token:$token}}],contexts:[{name:"application-delivery",context:{cluster:"stage",user:$user,namespace:$namespace}}],"current-context":"application-delivery"}')"
+    current_hash="missing"
+    if test -f "$output"; then current_hash="$(sha256sum "$output" | awk '{print $1}')"; fi
+    desired_hash="$(printf '%s\n' "$desired" | sha256sum | awk '{print $1}')"
+    if test "$current_hash" = "$desired_hash"; then
+      printf 'changed=false\n'
+    else
+      umask 077
+      printf '%s\n' "$desired" >"${output}.desired"
+      mv "${output}.desired" "$output"
+      printf 'changed=true\n'
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: app_delivery_kubeconfig_reconcile
+  changed_when: "'changed=true' in app_delivery_kubeconfig_reconcile.stdout"
+  no_log: true
+
+- name: Store the authorized restricted kubeconfig representation
+  ansible.builtin.shell: |
+    set -euo pipefail
+    file={{ k3s_stage_secrets_path | quote }}
+    key={{ app_delivery_kubeconfig_field | quote }}
+    value="$(base64 -w0 <{{ app_delivery_kubeconfig_path | quote }})"
+    existing="$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$file")"
+    if test "$existing" = "$value"; then
+      printf 'changed=false\n'
+      exit 0
+    fi
+    temporary="${file}.app-delivery"
+    umask 077
+    awk -F= -v key="$key" -v value="$value" '
+      BEGIN {done=0}
+      $1 == key {print key "=" value; done=1; next}
+      {print}
+      END {if (!done) print key "=" value}
+    ' "$file" >"$temporary"
+    mv "$temporary" "$file"
+    printf 'changed=true\n'
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: app_delivery_saved_kubeconfig
+  changed_when: "'changed=true' in app_delivery_saved_kubeconfig.stdout"
+  no_log: true
+
+- name: Verify restricted kubeconfig structure
+  ansible.builtin.shell: |
+    set -euo pipefail
+    config="$(kubectl --kubeconfig {{ app_delivery_kubeconfig_path | quote }} config view --raw -o json)"
+    test "$(jq -r '."current-context"' <<<"$config")" = application-delivery
+    test "$(jq -r '.contexts[] | select(.name == "application-delivery") | .context.namespace' <<<"$config")" = {{ app_delivery_namespace | quote }}
+    test "$(jq '[.users[].user | has("token")] | all' <<<"$config")" = true
+    test "$(jq '[.users[].user | has("client-certificate-data") or has("client-key-data")] | any' <<<"$config")" = false
+    test "$(stat -c %a {{ app_delivery_kubeconfig_path | quote }})" = 600
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  no_log: true
+
+- name: Verify required namespace-scoped deployer permissions
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ app_delivery_kubeconfig_path | quote }}
+    namespace={{ app_delivery_namespace | quote }}
+    while read -r verb resource; do
+      test "$(kubectl --kubeconfig "$kubeconfig" auth can-i "$verb" "$resource" -n "$namespace")" = yes
+    done <<'EOF'
+    create configmaps
+    create secrets
+    create services
+    create serviceaccounts
+    get pods
+    get pods/log
+    get events
+    create deployments.apps
+    get replicasets.apps
+    create jobs.batch
+    create servicemonitors.monitoring.coreos.com
+    create prometheusrules.monitoring.coreos.com
+    EOF
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Verify forbidden cluster and cross-Namespace permissions
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ app_delivery_kubeconfig_path | quote }}
+    while read -r verb resource namespace; do
+      if test "$namespace" = cluster; then
+        answer="$(kubectl --kubeconfig "$kubeconfig" auth can-i "$verb" "$resource" 2>/dev/null || true)"
+      else
+        answer="$(kubectl --kubeconfig "$kubeconfig" auth can-i "$verb" "$resource" -n "$namespace" 2>/dev/null || true)"
+      fi
+      test "$answer" = no
+    done <<'EOF'
+    get nodes cluster
+    create namespaces cluster
+    create clusterroles.rbac.authorization.k8s.io cluster
+    create clusterrolebindings.rbac.authorization.k8s.io cluster
+    create customresourcedefinitions.apiextensions.k8s.io cluster
+    get secrets monitoring
+    create deployments.apps monitoring
+    get secrets database
+    create deployments.apps database
+    create clusters.postgresql.cnpg.io ip-country-api
+    EOF
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Verify application-delivery resources without Secret bodies
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespace={{ app_delivery_namespace | quote }}
+    test "$(kubectl --kubeconfig "$kubeconfig" get namespace "$namespace" -o name)" = namespace/$namespace
+    test "$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get serviceaccount {{ app_delivery_service_account | quote }} -o name)" = serviceaccount/{{ app_delivery_service_account }}
+    test "$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get role {{ app_delivery_role | quote }} -o name)" = role.rbac.authorization.k8s.io/{{ app_delivery_role }}
+    test "$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get rolebinding {{ app_delivery_role_binding | quote }} -o name)" = rolebinding.rbac.authorization.k8s.io/{{ app_delivery_role_binding }}
+    test "$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get secret {{ app_delivery_registry_pull_secret | quote }} -o jsonpath='{.type}')" = kubernetes.io/dockerconfigjson
+    test "$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get deployments -o name | wc -l)" -eq 0
+    test "$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get jobs -o name | wc -l)" -eq 0
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Report sanitized application-delivery readiness
+  ansible.builtin.debug:
+    msg:
+      namespace: "{{ app_delivery_namespace }}"
+      service_account: "{{ app_delivery_service_account }}"
+      role: "{{ app_delivery_role }}"
+      role_binding: "{{ app_delivery_role_binding }}"
+      token_secret: "{{ app_delivery_token_secret }}"
+      registry_pull_secret: "{{ app_delivery_registry_pull_secret }}"
+      restricted_kubeconfig: ready
+      application_workloads: 0

@@ -1,0 +1,124 @@
+---
+- name: Require installation from the inventory-selected initial server
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == groups['k3s_initial_server'][0]
+      - cloudnativepg_chart_version == '0.29.0'
+      - cloudnativepg_app_version == '1.30.0'
+
+- name: Create the ignored CloudNativePG runtime directory
+  ansible.builtin.file:
+    path: "{{ cloudnativepg_runtime_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+- name: Download the exact CloudNativePG chart with checksum verification
+  ansible.builtin.get_url:
+    url: "{{ cloudnativepg_chart_url }}"
+    dest: "{{ cloudnativepg_runtime_dir }}/{{ cloudnativepg_chart_name }}-{{ cloudnativepg_chart_version }}.tgz"
+    checksum: "sha256:{{ cloudnativepg_chart_sha256 }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+
+- name: Verify Chart metadata, CRDs, and pinned image contract
+  ansible.builtin.shell: |
+    set -euo pipefail
+    package={{ (cloudnativepg_runtime_dir + '/' + cloudnativepg_chart_name + '-' + cloudnativepg_chart_version + '.tgz') | quote }}
+    test "$(sha256sum "$package" | awk '{print $1}')" = {{ cloudnativepg_chart_sha256 | quote }}
+    metadata="$(tar -xOf "$package" cloudnative-pg/Chart.yaml | python3 -c 'import sys,yaml; v=yaml.safe_load(sys.stdin); print(v["name"],v["version"],v["appVersion"])')"
+    test "$metadata" = {{ (cloudnativepg_chart_name + ' ' + cloudnativepg_chart_version + ' ' + cloudnativepg_app_version) | quote }}
+    crds="$(tar -xOf "$package" cloudnative-pg/templates/crds/crds.yaml)"
+    for crd in clusters.postgresql.cnpg.io databases.postgresql.cnpg.io databaseroles.postgresql.cnpg.io scheduledbackups.postgresql.cnpg.io poolers.postgresql.cnpg.io; do grep -Fq "name: $crd" <<<"$crds"; done
+    grep -Fq 'enableSuperuserAccess:' <<<"$crds"
+    grep -Fq 'synchronous:' <<<"$crds"
+    grep -Fq 'enablePodMonitor:' <<<"$crds"
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Render the K3s Helm Controller resources
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ cloudnativepg_runtime_dir }}/{{ item.dest }}"
+    mode: "0600"
+  loop:
+    - {src: cloudnativepg-helmchartconfig.yaml.j2, dest: cloudnativepg-helmchartconfig.yaml}
+    - {src: cloudnativepg-helmchart.yaml.j2, dest: cloudnativepg-helmchart.yaml}
+  delegate_to: localhost
+  become: false
+
+- name: Apply the CloudNativePG HelmChartConfig before the HelmChart
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig, "{{ k3s_kubeconfig_materialized_path }}", apply, -f, "{{ cloudnativepg_runtime_dir }}/cloudnativepg-helmchartconfig.yaml"]
+  delegate_to: localhost
+  become: false
+  register: cloudnativepg_config_apply
+  changed_when: "'created' in cloudnativepg_config_apply.stdout or 'configured' in cloudnativepg_config_apply.stdout"
+
+- name: Apply the pinned CloudNativePG HelmChart only when different
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    manifest={{ (cloudnativepg_runtime_dir + '/cloudnativepg-helmchart.yaml') | quote }}
+    if kubectl --kubeconfig "$kubeconfig" diff -f "$manifest" >/dev/null; then
+      printf 'changed=false\n'
+    else
+      rc=$?
+      test "$rc" -eq 1
+      kubectl --kubeconfig "$kubeconfig" apply -f "$manifest" >/dev/null
+      printf 'changed=true\n'
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: cloudnativepg_chart_apply
+  changed_when: "'changed=true' in cloudnativepg_chart_apply.stdout"
+
+- name: Wait for CRDs, webhook, Operator Deployment, and PodMonitor
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    for attempt in $(seq 1 180); do
+      established=0
+      for crd in clusters.postgresql.cnpg.io databases.postgresql.cnpg.io databaseroles.postgresql.cnpg.io scheduledbackups.postgresql.cnpg.io poolers.postgresql.cnpg.io; do
+        if test "$(kubectl --kubeconfig "$kubeconfig" get crd "$crd" -o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True; then established=$((established + 1)); fi
+      done
+      ready="$(kubectl --kubeconfig "$kubeconfig" -n {{ cloudnativepg_namespace }} get deployment {{ cloudnativepg_release }} -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+      webhook="$(kubectl --kubeconfig "$kubeconfig" get validatingwebhookconfiguration -l app.kubernetes.io/name=cloudnative-pg -o name 2>/dev/null | wc -l)"
+      monitor="$(kubectl --kubeconfig "$kubeconfig" -n {{ cloudnativepg_namespace }} get podmonitor -l app.kubernetes.io/name=cloudnative-pg -o name 2>/dev/null | wc -l)"
+      if test "$established" -eq 5 -a "${ready:-0}" -eq 1 -a "$webhook" -ge 1 -a "$monitor" -eq 1; then exit 0; fi
+      sleep 5
+    done
+    kubectl --kubeconfig "$kubeconfig" -n {{ cloudnativepg_namespace }} get all >&2
+    kubectl --kubeconfig "$kubeconfig" -n kube-system get helmchart {{ cloudnativepg_release }} -o yaml >&2
+    exit 1
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Wait for the CloudNativePG Operator Prometheus target
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    service="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-prometheus -o json | jq -r '.items[0].metadata.name')"
+    for attempt in $(seq 1 60); do
+      targets="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${service}:9090/proxy/api/v1/targets")"
+      up="$(jq --arg target_namespace {{ cloudnativepg_namespace | quote }} '[.data.activeTargets[] | select(.health == "up" and .labels.namespace == $target_namespace)] | length' <<<"$targets")"
+      down="$(jq --arg target_namespace {{ cloudnativepg_namespace | quote }} '[.data.activeTargets[] | select(.health != "up" and .labels.namespace == $target_namespace)] | length' <<<"$targets")"
+      if test "$up" -eq 1 -a "$down" -eq 0; then exit 0; fi
+      sleep 5
+    done
+    exit 1
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false

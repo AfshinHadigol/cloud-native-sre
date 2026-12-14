@@ -1,0 +1,149 @@
+---
+- name: Require the exact Terraform inventory contract
+  ansible.builtin.assert:
+    that:
+      - groups['k3s_servers'] | length == 3
+      - groups['k3s_initial_server'] | length == 1
+      - groups['k3s_initial_server'][0] in groups['k3s_servers']
+      - k3s_controller_management_ip not in (groups['k3s_servers'] | map('extract', hostvars, 'ansible_host') | list)
+  run_once: true
+
+- name: Require node capacity for the monitoring foundation
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.processor_vcpus | int >= 4
+      - ansible_facts.memtotal_mb | int >= 7900
+      - (ansible_facts.mounts | selectattr('mount', 'equalto', '/') | first).size_available | int >= monitoring_minimum_root_free_bytes
+      - ansible_facts.distribution == 'Ubuntu'
+      - ansible_facts.distribution_version is version('24.04', '==')
+
+- name: Verify outbound DNS and HTTPS from every node
+  ansible.builtin.shell: |
+    set -euo pipefail
+    getent ahostsv4 github.com >/dev/null
+    for attempt in $(seq 1 5); do
+      curl --max-time 20 -fsSIL {{ monitoring_chart_url | quote }} >/dev/null && break
+      test "$attempt" -lt 5
+      sleep 2
+    done
+    for registry in https://registry-1.docker.io/v2/ https://m.daocloud.io/v2/; do
+      code=000
+      for attempt in $(seq 1 5); do
+        code="$(curl --max-time 20 -sS -o /dev/null -w '%{http_code}' "$registry" || true)"
+        if test "$code" = 200 -o "$code" = 401; then break; fi
+        sleep 2
+      done
+      test "$code" = 200 -o "$code" = 401
+    done
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Read K3s and cluster baseline through the Controller kubeconfig
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    nodes="$(kubectl --kubeconfig "$kubeconfig" get nodes -o json)"
+    test "$(jq '.items | length' <<<"$nodes")" -eq 3
+    test "$(jq '[.items[] | select(any(.status.conditions[]; .type == "Ready" and .status == "True"))] | length' <<<"$nodes")" -eq 3
+    test "$(jq --arg version {{ k3s_version | quote }} '[.items[] | select(.status.nodeInfo.kubeletVersion == $version)] | length' <<<"$nodes")" -eq 3
+    for deployment in coredns metrics-server local-path-provisioner; do
+      test "$(kubectl --kubeconfig "$kubeconfig" -n kube-system get deployment "$deployment" -o jsonpath='{.status.availableReplicas}')" = 1
+    done
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  run_once: true
+  changed_when: false
+
+- name: Verify embedded-etcd health and leadership
+  ansible.builtin.shell: |
+    set -euo pipefail
+    healthy=0
+    leaders=0
+    {% for host in groups['k3s_servers'] %}
+    test "$(curl --max-time 10 -fsS http://{{ hostvars[host].ansible_host }}:2381/health | jq -r '.health')" = true
+    healthy=$((healthy + 1))
+    metrics="$(curl --max-time 10 -fsS http://{{ hostvars[host].ansible_host }}:2381/metrics)"
+    if grep -Eq '^etcd_server_is_leader 1(\.0)?$' <<<"$metrics"; then leaders=$((leaders + 1)); fi
+    {% endfor %}
+    test "$healthy" -eq 3
+    test "$leaders" -eq 1
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ groups['k3s_initial_server'][0] }}"
+  run_once: true
+  changed_when: false
+
+- name: Classify monitoring namespace and Helm Controller state
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespace="$(kubectl --kubeconfig "$kubeconfig" get namespace {{ monitoring_namespace }} -o name --ignore-not-found)"
+    chart="$(kubectl --kubeconfig "$kubeconfig" -n kube-system get helmchart {{ monitoring_release }} -o name --ignore-not-found)"
+    if test -z "$namespace" -a -z "$chart"; then
+      echo fresh
+    elif test -n "$namespace" -a -n "$chart"; then
+      echo installed-and-consistent
+    else
+      echo partial-or-conflicting
+      exit 1
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: monitoring_preflight_state
+  changed_when: false
+
+- name: Reject service, PVC, CRD, and NodePort conflicts
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    services="$(kubectl --kubeconfig "$kubeconfig" get services -A -o json)"
+    conflicts="$(jq '[.items[] | select(any(.spec.ports[]?; .nodePort == {{ monitoring_grafana_nodeport }})) | select(.metadata.namespace != "monitoring" or (.metadata.name | test("grafana") | not))] | length' <<<"$services")"
+    test "$conflicts" -eq 0
+    test "$(jq '[.items[] | select(.metadata.namespace == "monitoring") | select(any(.spec.ports[]?; .nodePort == {{ monitoring_reserved_application_nodeport }}))] | length' <<<"$services")" -eq 0
+    if test {{ monitoring_preflight_state.stdout | quote }} = fresh; then
+      test "$(kubectl --kubeconfig "$kubeconfig" get crd -o json | jq '[.items[] | select(.metadata.name | endswith("monitoring.coreos.com"))] | length')" -eq 0
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  run_once: true
+  changed_when: false
+
+- name: Render and parse monitoring templates entirely in memory
+  ansible.builtin.set_fact:
+    monitoring_preflight_rendered_values: >-
+      {{ lookup('template', k3s_repository_root + '/ansible/roles/monitoring_stack/templates/monitoring-values.yaml.j2') | from_yaml }}
+    monitoring_preflight_rendered_chart: >-
+      {{ lookup('template', k3s_repository_root + '/ansible/roles/monitoring_stack/templates/monitoring-helmchart.yaml.j2') | from_yaml }}
+    monitoring_preflight_rendered_etcd: >-
+      {{ lookup('template', k3s_repository_root + '/ansible/roles/monitoring_stack/templates/etcd-endpointslice.yaml.j2') | from_yaml }}
+    monitoring_preflight_rendered_alerts: >-
+      {{ lookup('template', k3s_repository_root + '/ansible/roles/monitoring_stack/templates/platform-alerts.yaml.j2') | from_yaml }}
+  run_once: true
+
+- name: Require the rendered chart, Alertmanager, etcd, and alert contracts
+  ansible.builtin.assert:
+    that:
+      - monitoring_preflight_rendered_chart.spec.version == monitoring_chart_version
+      - monitoring_preflight_rendered_values.alertmanager.config.receivers | length == 4
+      - monitoring_preflight_rendered_values.alertmanager.config.inhibit_rules | length == 3
+      - monitoring_preflight_rendered_etcd.endpoints | length == 3
+      - monitoring_preflight_rendered_alerts.spec.groups[0].rules | length == 8
+  run_once: true
+
+- name: Report monitoring preflight result
+  ansible.builtin.debug:
+    msg:
+      state: "{{ monitoring_preflight_state.stdout }}"
+      nodes: "{{ groups['k3s_servers'] }}"
+      chart: "{{ monitoring_chart_name }}-{{ monitoring_chart_version }}"
+      nodeport: "{{ monitoring_grafana_nodeport }}"
+      changed_contract: 0
+  run_once: true

@@ -1,0 +1,5 @@
+---
+k3s_download_url: "https://github.com/k3s-io/k3s/releases/download/{{ k3s_version | urlencode }}/k3s"
+k3s_binary_path: /usr/local/bin/k3s
+k3s_config_path: /etc/rancher/k3s/config.yaml
+k3s_service_path: /etc/systemd/system/k3s.service

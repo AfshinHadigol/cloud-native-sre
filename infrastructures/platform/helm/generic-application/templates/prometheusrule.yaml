@@ -1,0 +1,20 @@
+{{- if and .Values.monitoring.enabled .Values.monitoring.prometheusRule.enabled }}
+{{- include "generic-application.requireMonitoringAPI" (list "monitoring.coreos.com/v1/PrometheusRule" .) }}
+{{- if eq (len .Values.monitoring.prometheusRule.groups) 0 }}
+{{- fail "monitoring.prometheusRule.groups must contain at least one group" }}
+{{- end }}
+{{- range .Values.monitoring.prometheusRule.groups }}
+{{- if or (not (hasKey . "name")) (not (hasKey . "rules")) (eq (len .rules) 0) }}
+{{- fail "each enabled PrometheusRule group requires a name and at least one rule" }}
+{{- end }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "generic-application.fullname" . }}
+  labels:
+    {{- include "generic-application.labels" . | nindent 4 }}
+spec:
+  groups:
+    {{- toYaml .Values.monitoring.prometheusRule.groups | nindent 4 }}
+{{- end }}

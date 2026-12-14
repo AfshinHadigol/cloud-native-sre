@@ -1,0 +1,16 @@
+---
+- name: Render platform alert rules
+  ansible.builtin.template:
+    src: platform-alerts.yaml.j2
+    dest: "{{ monitoring_runtime_dir }}/platform-alerts.yaml"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+
+- name: Apply platform alert rules
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig, "{{ k3s_kubeconfig_materialized_path }}", apply, -f, "{{ monitoring_runtime_dir }}/platform-alerts.yaml"]
+  delegate_to: localhost
+  become: false
+  register: monitoring_alerts_apply
+  changed_when: "'created' in monitoring_alerts_apply.stdout or 'configured' in monitoring_alerts_apply.stdout"

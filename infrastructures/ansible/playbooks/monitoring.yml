@@ -1,0 +1,4 @@
+---
+- import_playbook: 10-monitoring-preflight.yml
+- import_playbook: 11-install-monitoring.yml
+- import_playbook: 12-verify-monitoring.yml

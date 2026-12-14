@@ -1,0 +1,26 @@
+# Expendable Terraform/runtime material only.
+**/.terraform/
+/.runtime/
+/challenge/
+/ansible/inventories/*/hosts.ini
+/terraform/environments/*.tfvars
+*.tfstate
+*.tfstate.*
+*.tfplan
+secrets.env
+*.pem
+*.key
+kubeconfig
+
+*.lock.info
+*.log
+crash.log
+crash.*.log
+__pycache__/
+*.pyc
+
+# Editor and operating-system noise.
+.DS_Store
+.idea/
+.vscode/
+*~

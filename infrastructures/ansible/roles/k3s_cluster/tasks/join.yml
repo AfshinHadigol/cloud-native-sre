@@ -1,0 +1,82 @@
+---
+- name: Join a fresh server with the token held only in memory
+  when: k3s_service_before.rc != 0
+  block:
+    - name: Read the initial server token into protected Ansible memory
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      delegate_to: "{{ k3s_initial_host }}"
+      register: k3s_join_token
+      no_log: true
+
+    - name: Set the join token in the transient systemd manager environment
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - set-environment
+          - "K3S_TOKEN={{ k3s_join_token.content | b64decode | trim }}"
+      changed_when: false
+      no_log: true
+
+    - name: Start and enable the joining K3s server
+      ansible.builtin.systemd_service:
+        name: k3s.service
+        enabled: true
+        state: started
+      no_log: true
+  always:
+    - name: Remove the transient join token from systemd manager memory
+      ansible.builtin.command:
+        argv: [systemctl, unset-environment, K3S_TOKEN]
+      changed_when: false
+      no_log: true
+
+- name: Restart an existing server only when version-controlled inputs changed
+  ansible.builtin.systemd_service:
+    name: k3s.service
+    enabled: true
+    state: restarted
+  when:
+    - k3s_service_before.rc == 0
+    - k3s_requires_restart
+
+- name: Keep an unchanged existing server active without restarting it
+  ansible.builtin.systemd_service:
+    name: k3s.service
+    enabled: true
+    state: started
+  when:
+    - k3s_service_before.rc == 0
+    - not k3s_requires_restart
+
+- name: Wait for the joining Kubernetes API
+  ansible.builtin.wait_for:
+    host: "{{ ansible_host }}"
+    port: 6443
+    state: started
+    timeout: 300
+
+- name: Wait for the serialized Ready and voting-member count
+  ansible.builtin.shell: |
+    set -euo pipefail
+    expected={{ groups['k3s_servers'].index(inventory_hostname) + 1 }}
+    nodes="$(k3s kubectl get nodes -o json)"
+    test "$(jq '.items | length' <<<"$nodes")" -eq "$expected"
+    test "$(jq '[.items[] | select(any(.status.conditions[]; .type == "Ready" and .status == "True"))] | length' <<<"$nodes")" -eq "$expected"
+    test "$(jq '[.items[] | select(any(.status.conditions[]; .type == "EtcdIsVoter" and .status == "True"))] | length' <<<"$nodes")" -eq "$expected"
+    leaders=0
+    {% for host in groups['k3s_servers'][:groups['k3s_servers'].index(inventory_hostname) + 1] %}
+    curl --max-time 10 -fsS "http://{{ hostvars[host].ansible_host }}:2381/health" | jq -e '.health == true or .health == "true"' >/dev/null
+    metrics="$(curl --max-time 10 -fsS "http://{{ hostvars[host].ansible_host }}:2381/metrics")"
+    if grep -Eq '^etcd_server_is_leader 1(\.0)?$' <<<"$metrics"; then leaders=$((leaders + 1)); fi
+    {% endfor %}
+    test "$leaders" -eq 1
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ k3s_initial_host }}"
+  register: k3s_join_ready
+  retries: 60
+  delay: 5
+  until: k3s_join_ready.rc == 0
+  changed_when: false
+  when: k3s_service_before.rc != 0

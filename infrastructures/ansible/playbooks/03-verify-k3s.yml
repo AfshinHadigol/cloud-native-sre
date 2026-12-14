@@ -1,0 +1,9 @@
+---
+- name: Read-only K3s and embedded-etcd verification
+  hosts: k3s_servers
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  roles:
+    - k3s_verify

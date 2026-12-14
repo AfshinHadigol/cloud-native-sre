@@ -1,0 +1,15 @@
+[k3s_servers]
+stage-k3s-01 ansible_host=192.0.2.11 ansible_user=ubuntu
+stage-k3s-02 ansible_host=192.0.2.12 ansible_user=ubuntu
+stage-k3s-03 ansible_host=192.0.2.13 ansible_user=ubuntu
+
+[k3s_initial_server]
+stage-k3s-01
+
+[k3s_cluster:children]
+k3s_servers
+
+[all:vars]
+ansible_python_interpreter=/usr/bin/python3
+k3s_cluster_cidr=10.42.0.0/16
+k3s_service_cidr=10.43.0.0/16

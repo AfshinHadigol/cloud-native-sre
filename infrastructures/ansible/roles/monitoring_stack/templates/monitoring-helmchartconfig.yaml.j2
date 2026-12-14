@@ -1,0 +1,8 @@
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: {{ monitoring_release }}
+  namespace: kube-system
+spec:
+  valuesContent: |-
+{{ lookup('template', 'monitoring-values.yaml.j2') | indent(4, true) }}

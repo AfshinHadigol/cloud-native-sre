@@ -1,0 +1,243 @@
+---
+- name: Build the credential contract for {{ postgresql_database.name }}
+  ansible.builtin.set_fact:
+    postgresql_database_credentials:
+      - role: "{{ postgresql_database.owner_role }}"
+        secret: "{{ postgresql_database.owner_secret_name }}"
+        recovery_field: "POSTGRESQL_{{ postgresql_database.name | upper }}_OWNER_PASSWORD_B64"
+      - role: "{{ postgresql_database.migration_role }}"
+        secret: "{{ postgresql_database.migration_secret_name }}"
+        recovery_field: "POSTGRESQL_{{ postgresql_database.name | upper }}_MIGRATION_PASSWORD_B64"
+      - role: "{{ postgresql_database.runtime_role }}"
+        secret: "{{ postgresql_database.runtime_secret_name }}"
+        recovery_field: "POSTGRESQL_{{ postgresql_database.name | upper }}_RUNTIME_PASSWORD_B64"
+
+- name: Create only missing stable credential Secrets for {{ postgresql_database.name }}
+  ansible.builtin.shell: |
+    set -euo pipefail
+    umask 077
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespace={{ postgresql_namespace | quote }}
+    secret={{ item.secret | quote }}
+    role={{ item.role | quote }}
+    database={{ postgresql_database.name | quote }}
+    host={{ (postgresql_database.connection.service + '.' + postgresql_namespace + '.svc.cluster.local') | quote }}
+    port={{ postgresql_database.connection.port | string | quote }}
+    sslmode={{ postgresql_database.connection.sslmode | quote }}
+    changed=false
+    if ! kubectl --kubeconfig "$kubeconfig" -n "$namespace" get secret "$secret" >/dev/null 2>&1; then
+      password="$(openssl rand -hex 32)"
+      uri="postgresql://${role}:${password}@${host}:${port}/${database}?sslmode=${sslmode}"
+      kubectl --kubeconfig "$kubeconfig" -n "$namespace" create secret generic "$secret" \
+        --type={{ postgresql_secret_type | quote }} \
+        --from-literal=username="$role" \
+        --from-literal=password="$password" \
+        --from-literal=database="$database" \
+        --from-literal=host="$host" \
+        --from-literal=port="$port" \
+        --from-literal=sslmode="$sslmode" \
+        --from-literal=uri="$uri" \
+        --from-literal=DATABASE_URL="$uri" \
+        --dry-run=client -o yaml | kubectl --kubeconfig "$kubeconfig" apply -f - >/dev/null
+      changed=true
+    fi
+    secret_json="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get secret "$secret" -o json)"
+    test "$(jq -r '.type' <<<"$secret_json")" = {{ postgresql_secret_type | quote }}
+    test "$(jq -r '.data.username | @base64d' <<<"$secret_json")" = "$role"
+    password_b64="$(jq -r '.data.password' <<<"$secret_json")"
+    secrets_file={{ k3s_stage_secrets_path | quote }}
+    field={{ item.recovery_field | quote }}
+    recovery_updated=false
+    current="$(awk -F= -v field="$field" '$1 == field {sub(/^[^=]*=/, ""); print; exit}' "$secrets_file")"
+    if test "$current" != "$password_b64"; then
+      tmp="$(mktemp "${secrets_file}.XXXXXX")"
+      awk -F= -v field="$field" '$1 != field {print}' "$secrets_file" >"$tmp"
+      printf '%s=%s\n' "$field" "$password_b64" >>"$tmp"
+      chmod 0600 "$tmp"
+      mv "$tmp" "$secrets_file"
+      recovery_updated=true
+    fi
+    printf 'created=%s\nrecovery_updated=%s\n' "$changed" "$recovery_updated"
+  args:
+    executable: /bin/bash
+  loop: "{{ postgresql_database_credentials }}"
+  loop_control:
+    label: "{{ item.secret }}"
+  delegate_to: localhost
+  become: false
+  register: postgresql_secret_reconcile
+  changed_when: "'created=true' in postgresql_secret_reconcile.stdout or 'recovery_updated=true' in postgresql_secret_reconcile.stdout"
+  no_log: true
+
+- name: Render native DatabaseRole and Database resources for {{ postgresql_database.name }}
+  ansible.builtin.template:
+    src: database-resources.yaml.j2
+    dest: "{{ postgresql_runtime_dir }}/database-{{ postgresql_database.name }}.yaml"
+    mode: "0600"
+  vars:
+    item: "{{ postgresql_database }}"
+  delegate_to: localhost
+  become: false
+
+- name: Validate native database resources against the installed CRD schema
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig, "{{ k3s_kubeconfig_materialized_path }}", apply, --dry-run=server, -f, "{{ postgresql_runtime_dir }}/database-{{ postgresql_database.name }}.yaml"]
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Apply native database resources for {{ postgresql_database.name }} only when different
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    manifest={{ (postgresql_runtime_dir + '/database-' + postgresql_database.name + '.yaml') | quote }}
+    if kubectl --kubeconfig "$kubeconfig" diff -f "$manifest" >/dev/null; then
+      printf 'changed=false\n'
+    else
+      rc=$?
+      test "$rc" -eq 1
+      kubectl --kubeconfig "$kubeconfig" apply -f "$manifest" >/dev/null
+      printf 'changed=true\n'
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_database_apply
+  changed_when: "'changed=true' in postgresql_database_apply.stdout"
+
+- name: Wait for native DatabaseRole and Database reconciliation
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespace={{ postgresql_namespace | quote }}
+    for attempt in $(seq 1 120); do
+      roles="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get databaserole -l postgresql.cnpg.io/database={{ postgresql_database.name | quote }} -o json)"
+      database="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get database {{ postgresql_database.name | replace('_', '-') | quote }} -o json)"
+      role_count="$(jq '[.items[] | select(.status.applied == true)] | length' <<<"$roles")"
+      db_applied="$(jq -r '.status.applied // false' <<<"$database")"
+      if test "$role_count" -eq 3 -a "$db_applied" = true; then exit 0; fi
+      sleep 5
+    done
+    kubectl --kubeconfig "$kubeconfig" -n "$namespace" get databaserole,database >&2
+    exit 1
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Reconcile grants not modeled by the CloudNativePG Database API
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespace={{ postgresql_namespace | quote }}
+    primary="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l cnpg.io/cluster={{ postgresql_cluster_name | quote }},role=primary -o jsonpath='{.items[0].metadata.name}')"
+    database={{ postgresql_database.name | quote }}
+    owner={{ postgresql_database.owner_role | quote }}
+    migration={{ postgresql_database.migration_role | quote }}
+    runtime={{ postgresql_database.runtime_role | quote }}
+    schema={{ postgresql_database.schema | quote }}
+    needs="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d "$database" -v ON_ERROR_STOP=1 -c "
+      SELECT NOT (
+        has_database_privilege('$runtime', '$database', 'CONNECT')
+        AND has_schema_privilege('$runtime', '$schema', 'USAGE')
+        AND NOT has_schema_privilege('$runtime', '$schema', 'CREATE')
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname='$schema' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+            AND NOT has_table_privilege('$runtime', c.oid, 'SELECT, INSERT, UPDATE, DELETE')
+        )
+        AND EXISTS (
+          SELECT 1 FROM pg_catalog.pg_default_acl d
+          JOIN pg_catalog.pg_roles r ON r.oid=d.defaclrole
+          JOIN pg_catalog.pg_namespace n ON n.oid=d.defaclnamespace,
+          LATERAL aclexplode(d.defaclacl) a
+          JOIN pg_catalog.pg_roles grantee ON grantee.oid=a.grantee
+          WHERE r.rolname='$owner' AND n.nspname='$schema' AND d.defaclobjtype='r'
+            AND grantee.rolname='$runtime' AND a.privilege_type='SELECT'
+        )
+        AND EXISTS (
+          SELECT 1 FROM pg_catalog.pg_default_acl d
+          JOIN pg_catalog.pg_roles r ON r.oid=d.defaclrole
+          JOIN pg_catalog.pg_namespace n ON n.oid=d.defaclnamespace,
+          LATERAL aclexplode(d.defaclacl) a
+          JOIN pg_catalog.pg_roles grantee ON grantee.oid=a.grantee
+          WHERE r.rolname='$migration' AND n.nspname='$schema' AND d.defaclobjtype='r'
+            AND grantee.rolname='$runtime' AND a.privilege_type='SELECT'
+        )
+      );")"
+    if test "$needs" = t; then
+      kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec -i "$primary" -c postgres -- psql -X -d "$database" -v ON_ERROR_STOP=1 <<SQL >/dev/null
+    REVOKE ALL ON DATABASE "$database" FROM "$runtime";
+    GRANT CONNECT ON DATABASE "$database" TO "$runtime";
+    REVOKE CREATE ON SCHEMA "$schema" FROM "$runtime";
+    GRANT USAGE ON SCHEMA "$schema" TO "$runtime";
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "$schema" TO "$runtime";
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "$schema" TO "$runtime";
+    ALTER DEFAULT PRIVILEGES FOR ROLE "$owner" IN SCHEMA "$schema" GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "$runtime";
+    ALTER DEFAULT PRIVILEGES FOR ROLE "$owner" IN SCHEMA "$schema" GRANT USAGE, SELECT ON SEQUENCES TO "$runtime";
+    ALTER DEFAULT PRIVILEGES FOR ROLE "$migration" IN SCHEMA "$schema" GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "$runtime";
+    ALTER DEFAULT PRIVILEGES FOR ROLE "$migration" IN SCHEMA "$schema" GRANT USAGE, SELECT ON SEQUENCES TO "$runtime";
+    SQL
+      printf 'changed=true\n'
+    else
+      printf 'changed=false\n'
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_grants_reconcile
+  changed_when: "'changed=true' in postgresql_grants_reconcile.stdout"
+
+- name: Reconcile extensions when native status is stale on the live primary
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    primary="$(kubectl --kubeconfig "$kubeconfig" -n {{ postgresql_namespace | quote }} get pod -l cnpg.io/cluster={{ postgresql_cluster_name | quote }},role=primary -o jsonpath='{.items[0].metadata.name}')"
+    changed=false
+    {% for extension in postgresql_database.extensions %}
+    actual="$(kubectl --kubeconfig "$kubeconfig" -n {{ postgresql_namespace | quote }} exec "$primary" -c postgres -- psql -XAt -d {{ postgresql_database.name | quote }} -v ON_ERROR_STOP=1 -c "SELECT extname FROM pg_catalog.pg_extension WHERE extname='{{ extension }}';")"
+    if test "$actual" != {{ extension | quote }}; then
+      kubectl --kubeconfig "$kubeconfig" -n {{ postgresql_namespace | quote }} exec "$primary" -c postgres -- psql -X -d {{ postgresql_database.name | quote }} -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS "{{ extension }}";' >/dev/null
+      changed=true
+    fi
+    {% endfor %}
+    printf 'changed=%s\n' "$changed"
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_extension_reconcile
+  changed_when: "'changed=true' in postgresql_extension_reconcile.stdout"
+
+- name: Verify dedicated role login and runtime restrictions
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespace={{ postgresql_namespace | quote }}
+    primary="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l cnpg.io/cluster={{ postgresql_cluster_name | quote }},role=primary -o jsonpath='{.items[0].metadata.name}')"
+    host={{ (postgresql_database.connection.service + '.' + postgresql_namespace + '.svc.cluster.local') | quote }}
+    database={{ postgresql_database.name | quote }}
+    for contract in {{ postgresql_database.migration_role | quote }}:{{ postgresql_database.migration_secret_name | quote }} {{ postgresql_database.runtime_role | quote }}:{{ postgresql_database.runtime_secret_name | quote }}; do
+      role="${contract%%:*}"
+      secret="${contract##*:}"
+      password="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get secret "$secret" -o jsonpath='{.data.password}' | base64 --decode)"
+      kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- env PGPASSWORD="$password" psql "host=$host port=5432 dbname=$database user=$role sslmode=require" -XAt -v ON_ERROR_STOP=1 -c 'SELECT current_user' | grep -Fx "$role" >/dev/null
+    done
+    runtime={{ postgresql_database.runtime_role | quote }}
+    restrictions="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d "$database" -v ON_ERROR_STOP=1 -c "
+      SELECT (NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls
+              AND NOT has_database_privilege(rolname, '$database', 'CREATE')
+              AND NOT has_schema_privilege(rolname, '{{ postgresql_database.schema }}', 'CREATE'))
+      FROM pg_catalog.pg_roles WHERE rolname='$runtime';")"
+    test "$restrictions" = t
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  no_log: true

@@ -1,0 +1,12 @@
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: {{ cloudnativepg_release }}
+  namespace: kube-system
+spec:
+  chart: {{ cloudnativepg_chart_url }}
+  version: {{ cloudnativepg_chart_version | quote }}
+  targetNamespace: {{ cloudnativepg_namespace }}
+  createNamespace: true
+  failurePolicy: abort
+  timeout: 10m

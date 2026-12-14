@@ -1,0 +1,18 @@
+---
+app_delivery_namespace: ip-country-api
+app_delivery_service_account: gitlab-app-deployer
+app_delivery_token_secret: gitlab-app-deployer-token
+app_delivery_role: gitlab-app-deployer
+app_delivery_role_binding: gitlab-app-deployer
+app_delivery_registry_pull_secret: gitlab-registry-pull
+app_delivery_registry: "{{ lookup('ansible.builtin.env', 'SRE_APP_REGISTRY') }}"
+app_delivery_registry_project: "{{ lookup('ansible.builtin.env', 'SRE_APP_REGISTRY_PROJECT') }}"
+app_delivery_gitlab_url: "{{ lookup('ansible.builtin.env', 'SRE_GITLAB_URL') | regex_replace('/+$', '') }}"
+app_delivery_runtime_dir: "{{ k3s_repository_root }}/.runtime/stage/app-delivery"
+app_delivery_kubeconfig_path: "{{ k3s_repository_root }}/.runtime/stage/app-deployer-kubeconfig"
+app_delivery_registry_username_field: APP_REGISTRY_READ_USERNAME_B64
+app_delivery_registry_token_field: APP_REGISTRY_READ_TOKEN_B64
+app_delivery_kubeconfig_field: APP_DEPLOYER_KUBECONFIG_B64
+app_delivery_registry_ca_source: "{{ lookup('ansible.builtin.env', 'SRE_GITLAB_CA_SOURCE') }}"
+app_delivery_registry_ca: "{{ app_delivery_runtime_dir }}/gitlab-ca.crt"
+app_delivery_registry_node_ca: /usr/local/share/ca-certificates/portfolio-gitlab-registry.crt

@@ -1,0 +1,13 @@
+application:
+  name: contract-test
+image:
+  repository: registry.example.invalid/team/service
+  digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+monitoring:
+  enabled: false
+  serviceMonitor:
+    enabled: false
+  prometheusRule:
+    enabled: false
+  dashboard:
+    enabled: false

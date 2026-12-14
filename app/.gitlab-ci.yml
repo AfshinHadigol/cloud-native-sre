@@ -1,0 +1,363 @@
+stages:
+  - build
+  - deploy
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^prod-(0?[1-9]|1[0-2])\.(0?[1-9]|[12][0-9]|3[01])\.[0-9]{4}(-([01][0-9]|2[0-3])[0-5][0-9])?$/ && $CI_COMMIT_REF_PROTECTED == "true"'
+    - when: never
+
+variables:
+  PYTHON_IMAGE: "python:3.12.13-slim-bookworm@sha256:72d3d75f2639ab82b34b29390ad3d6e0827c775befee94edda8e9976818f488d"
+  POSTGRES_IMAGE: "postgres:18.4-bookworm@sha256:16fa100a3a6e92c0556632870455e7f8c6f3df5cefddd67d6b95292732bd7ff0"
+  DOCKER_CLI_IMAGE: "docker:29.6.2-cli@sha256:feb2d49bd65f274b3e4b4620beabe2f4691e5287e496da9fbc9830ed5f780676"
+  ALPINE_IMAGE: "alpine:3.23.3@sha256:59855d3dceb3ae53991193bd03301e082b2a7faa56a514b03527ae0ec2ce3a95"
+  UV_VERSION: "0.11.20"
+  HELM_VERSION: "v3.21.3"
+  HELM_SHA256: "15e041a93a590dce8100f39385cd98c84a765c9e36aeeb9e2dc6ff9e4769e2e0"
+  KUBECTL_VERSION: "v1.36.2"
+  KUBECTL_SHA256: "1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82"
+  UV_CACHE_DIR: "$CI_PROJECT_DIR/.cache/uv"
+
+default:
+  interruptible: true
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+
+build_validate:
+  stage: build
+  image: "$PYTHON_IMAGE"
+  tags:
+    - docker-build
+  services:
+    - name: "$POSTGRES_IMAGE"
+      alias: postgres
+      variables:
+        POSTGRES_DB: "$CI_TEST_POSTGRES_DB"
+        POSTGRES_USER: "$CI_TEST_POSTGRES_USER"
+        POSTGRES_PASSWORD: "$CI_TEST_POSTGRES_PASSWORD"
+  variables:
+    CI_TEST_POSTGRES_DB: "ip_country_ci_test"
+    CI_TEST_POSTGRES_USER: "ip_country_ci_test"
+    CI_TEST_POSTGRES_PASSWORD: "ci-only-disposable-password"
+    APP_ENV: "test"
+    GEOIP_PROVIDER: "fake"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^prod-(0?[1-9]|1[0-2])\.(0?[1-9]|[12][0-9]|3[01])\.[0-9]{4}(-([01][0-9]|2[0-3])[0-5][0-9])?$/ && $CI_COMMIT_REF_PROTECTED == "true"'
+  before_script:
+    - python -m pip install --no-cache-dir "uv==$UV_VERSION"
+    - uv sync --frozen --all-groups
+    - export DATABASE_URL="postgresql+psycopg://${CI_TEST_POSTGRES_USER}:${CI_TEST_POSTGRES_PASSWORD}@postgres:5432/${CI_TEST_POSTGRES_DB}"
+    - export TEST_DATABASE_URL="$DATABASE_URL"
+  script:
+    - uv lock --check
+    - uv run ruff format --check .
+    - uv run ruff check .
+    - uv run mypy
+    - uv run pytest -m "unit or api" --junitxml=unit-api-report.xml
+    - |
+      uv run python - <<'PY'
+      import os
+      import time
+      import psycopg
+
+      url = os.environ["TEST_DATABASE_URL"].replace(
+          "postgresql+psycopg://",
+          "postgresql://",
+          1,
+      )
+
+      for attempt in range(30):
+          try:
+              with psycopg.connect(url):
+                  break
+          except psycopg.OperationalError:
+              if attempt == 29:
+                  raise
+              time.sleep(2)
+      PY
+    - uv run alembic upgrade head
+    - uv run alembic check
+    - uv run pytest -m integration --junitxml=integration-report.xml
+    - uv run python deploy/scripts/validate-monitoring.py
+    - uv run python deploy/scripts/validate-dockerfile.py
+    - uv run python deploy/scripts/validate-ci-contract.py
+    - uv run python deploy/scripts/validate-repository.py
+    - bash -n deploy/scripts/*.sh
+    - python -m py_compile deploy/scripts/*.py
+  artifacts:
+    when: always
+    reports:
+      junit:
+        - unit-api-report.xml
+        - integration-report.xml
+    expire_in: 2 days
+
+build_image:
+  stage: build
+  image: "$DOCKER_CLI_IMAGE"
+  tags:
+    - docker-build
+  needs:
+    - job: build_validate
+      artifacts: false
+  variables:
+    CONTRACT_IMAGE: "$CI_REGISTRY_IMAGE:contract-$CI_COMMIT_SHA"
+    DOCKER_CONFIG: "$CI_PROJECT_DIR/.runtime/docker"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG =~ /^prod-(0?[1-9]|1[0-2])\.(0?[1-9]|[12][0-9]|3[01])\.[0-9]{4}(-([01][0-9]|2[0-3])[0-5][0-9])?$/ && $CI_COMMIT_REF_PROTECTED == "true"'
+  before_script:
+    - apk add --no-cache git
+  script:
+    - docker version
+    - mkdir -p "$DOCKER_CONFIG"
+    - export APP_VERSION="${CI_COMMIT_TAG:-ci-$CI_COMMIT_SHORT_SHA}"
+    - >-
+      docker build --pull
+      --build-arg "UV_VERSION=$UV_VERSION"
+      --build-arg "APP_VERSION=$APP_VERSION"
+      --build-arg "OCI_SOURCE=$CI_PROJECT_URL"
+      --build-arg "OCI_REVISION=$CI_COMMIT_SHA"
+      --tag "$CONTRACT_IMAGE" .
+    - test "$(docker image inspect "$CONTRACT_IMAGE" --format '{{.Config.User}}')" = "10001:10001"
+    - docker image inspect "$CONTRACT_IMAGE" --format '{{json .Config.ExposedPorts}}' | grep -q '"8080/tcp"'
+    - test "$(docker image inspect "$CONTRACT_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$CI_COMMIT_SHA"
+    - test "$(docker image inspect "$CONTRACT_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$APP_VERSION"
+    - '! docker image inspect "$CONTRACT_IMAGE" --format ''{{json .Config.Env}}'' | grep -E ''(DATABASE_URL=|IPINFO_TOKEN=|KUBE_CONFIG=|HELM_REGISTRY_PASSWORD=)'''
+    - docker run --rm --entrypoint sh "$CONTRACT_IMAGE" -c 'test -z "$(find / -xdev -type f -name ".env*" -print -quit 2>/dev/null)"'
+    - |
+      container="$(docker run -d --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+        --cap-drop ALL --security-opt no-new-privileges \
+        -e APP_ENV=test -e GEOIP_PROVIDER=fake \
+        -e TRUSTED_HOSTS=localhost \
+        -e DATABASE_URL=postgresql+psycopg://ci:ci@localhost:9/ci \
+        "$CONTRACT_IMAGE")"
+
+      trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+
+      for attempt in $(seq 1 30); do
+        if docker exec "$container" python -c \
+          'import urllib.request; urllib.request.urlopen("http://localhost:8080/health/live")'
+        then
+          break
+        fi
+
+        test "$attempt" -lt 30 || exit 1
+        sleep 2
+      done
+
+      docker exec "$container" python -c 'import urllib.error,urllib.request; request=urllib.request.Request("http://localhost:8080/health/live", headers={"Host":"untrusted.example.test"});
+      try: urllib.request.urlopen(request)
+      except urllib.error.HTTPError as error: assert error.code == 400
+      else: raise AssertionError("untrusted Host was accepted")'
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        [ "$CI_COMMIT_REF_PROTECTED" = "true" ] || {
+          echo 'Production tags must be protected.' >&2
+          exit 1
+        }
+
+        remote_main="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+
+        [ -n "$remote_main" ] && [ "$remote_main" = "$CI_COMMIT_SHA" ] || {
+          echo 'Deployment tag must point exactly to current remote main.' >&2
+          exit 1
+        }
+
+        printf '%s' "$CI_REGISTRY_PASSWORD" |
+          docker login "$CI_REGISTRY" \
+            --username "$CI_REGISTRY_USER" \
+            --password-stdin
+
+        release_ref="$CI_REGISTRY_IMAGE:$CI_COMMIT_TAG"
+        sha_ref="$CI_REGISTRY_IMAGE:sha-$CI_COMMIT_SHORT_SHA"
+
+        docker tag "$CONTRACT_IMAGE" "$release_ref"
+        docker tag "$CONTRACT_IMAGE" "$sha_ref"
+
+        docker push "$release_ref"
+        docker push "$sha_ref"
+
+        docker pull "$release_ref"
+
+        IMAGE_DIGEST="$(
+          docker image inspect "$release_ref" \
+            --format '{{index .RepoDigests 0}}' |
+          sed 's/.*@//'
+        )"
+
+        IMAGE_REFERENCE="$CI_REGISTRY_IMAGE@$IMAGE_DIGEST"
+
+        bash deploy/scripts/validate-image-reference.sh "$IMAGE_REFERENCE"
+
+        {
+          printf 'RELEASE_TAG=%s\n' "$CI_COMMIT_TAG"
+          printf 'SOURCE_COMMIT=%s\n' "$CI_COMMIT_SHA"
+          printf 'IMAGE_REPOSITORY=%s\n' "$CI_REGISTRY_IMAGE"
+          printf 'IMAGE_DIGEST=%s\n' "$IMAGE_DIGEST"
+          printf 'IMAGE_REFERENCE=%s\n' "$IMAGE_REFERENCE"
+          printf 'PIPELINE_ID=%s\n' "$CI_PIPELINE_ID"
+        } > release.env
+      fi
+  after_script:
+    - docker image rm -f "$CONTRACT_IMAGE" >/dev/null 2>&1 || true
+    - rm -rf "$CI_PROJECT_DIR/.runtime"
+  artifacts:
+    reports:
+      dotenv: release.env
+    paths:
+      - release.env
+    expire_in: 2 days
+
+deploy:
+  stage: deploy
+  image: "$ALPINE_IMAGE"
+  tags:
+    - k3s-deploy
+  needs:
+    - job: build_image
+      artifacts: true
+  resource_group: "$DEPLOY_ENVIRONMENT"
+  interruptible: false
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^prod-(0?[1-9]|1[0-2])\.(0?[1-9]|[12][0-9]|3[01])\.[0-9]{4}(-([01][0-9]|2[0-3])[0-5][0-9])?$/ && $CI_COMMIT_REF_PROTECTED == "true"'
+  environment:
+    name: "$DEPLOY_ENVIRONMENT"
+    url: "$APP_PUBLIC_URL"
+  before_script:
+    - apk add --no-cache bash ca-certificates curl jq python3 tar
+    - curl -fsSL -o /tmp/helm.tar.gz "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+    - echo "$HELM_SHA256  /tmp/helm.tar.gz" | sha256sum -c -
+    - tar -xzf /tmp/helm.tar.gz -C /tmp
+    - install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+    - curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+    - echo "$KUBECTL_SHA256  /usr/local/bin/kubectl" | sha256sum -c -
+    - chmod 0755 /usr/local/bin/kubectl
+  script:
+    - |
+      for name in \
+        DEPLOY_ENVIRONMENT \
+        KUBE_NAMESPACE \
+        HELM_RELEASE \
+        APP_NAME \
+        APP_PUBLIC_URL \
+        APP_NODE_URLS \
+        APP_REPLICA_COUNT \
+        APP_CONTAINER_PORT \
+        APP_SERVICE_PORT \
+        APP_SERVICE_TYPE \
+        IMAGE_PULL_SECRET \
+        RUNTIME_DATABASE_SECRET \
+        MIGRATION_DATABASE_SECRET \
+        HELM_CHART_REF \
+        HELM_CHART_VERSION \
+        HELM_REGISTRY \
+        GEOIP_PROVIDER \
+        APP_MONITORING_ENABLED \
+        APP_METRICS_PATH \
+        APP_METRICS_INTERVAL \
+        APP_PROMETHEUS_RULE_ENABLED \
+        APP_DASHBOARD_ENABLED \
+        GRAFANA_FOLDER \
+        APP_LOOKUP_TEST_IP \
+        IPINFO_TOKEN \
+        TRUSTED_HOSTS \
+        HELM_REGISTRY_USER \
+        HELM_REGISTRY_PASSWORD \
+        KUBE_CONFIG
+      do
+        [ -n "$(printenv "$name")" ] || {
+          printf 'Required GitLab CI/CD variable %s is missing.\n' "$name" >&2
+          exit 1
+        }
+      done
+
+      if [ "$APP_SERVICE_TYPE" = "NodePort" ] && [ -z "${APP_NODE_PORT:-}" ]; then
+        echo 'APP_NODE_PORT is required when APP_SERVICE_TYPE=NodePort.' >&2
+        exit 1
+      fi
+
+      case "$HELM_CHART_REF" in
+        oci://*/generic-application)
+          ;;
+        *)
+          echo 'HELM_CHART_REF must be an OCI reference ending in /generic-application.' >&2
+          exit 1
+          ;;
+      esac
+
+      [ "$HELM_CHART_VERSION" != "latest" ] || {
+        echo 'HELM_CHART_VERSION must be immutable and cannot be latest.' >&2
+        exit 1
+      }
+
+      [ -f "$KUBE_CONFIG" ] && [ -r "$KUBE_CONFIG" ] || {
+        echo 'KUBE_CONFIG must be a readable protected File variable.' >&2
+        exit 1
+      }
+
+    - export KUBECONFIG="$KUBE_CONFIG"
+    - export RUNTIME_DIR="$CI_PROJECT_DIR/.runtime"
+    - install -d -m 0700 "$RUNTIME_DIR"
+    - trap 'rm -rf "$RUNTIME_DIR" /tmp/helm.tar.gz /tmp/linux-amd64' EXIT
+    - |
+      kubectl auth can-i get deployments.apps \
+        --namespace "$KUBE_NAMESPACE" >/dev/null
+
+      kubectl auth can-i create deployments.apps \
+        --namespace "$KUBE_NAMESPACE" >/dev/null
+
+      kubectl auth can-i get jobs.batch \
+        --namespace "$KUBE_NAMESPACE" >/dev/null
+
+      kubectl auth can-i create secrets \
+        --namespace "$KUBE_NAMESPACE" >/dev/null
+
+      if kubectl auth can-i '*' '*' --all-namespaces >/dev/null 2>&1; then
+        echo 'KUBE_CONFIG must use a restricted namespace-scoped deployer, not cluster-admin.' >&2
+        exit 1
+      fi
+    - >-
+      printf '%s' "$HELM_REGISTRY_PASSWORD" |
+      helm registry login "$HELM_REGISTRY"
+      --username "$HELM_REGISTRY_USER"
+      --password-stdin
+    - >-
+      helm pull "$HELM_CHART_REF"
+      --version "$HELM_CHART_VERSION"
+      --destination "$RUNTIME_DIR"
+    - export PULLED_CHART_PATH="$(find "$RUNTIME_DIR" -maxdepth 1 -type f -name '*.tgz' -print -quit)"
+    - test -n "$PULLED_CHART_PATH"
+    - >-
+      helm show chart "$PULLED_CHART_PATH" |
+      grep -Fx "version: $HELM_CHART_VERSION"
+    - >-
+      helm show chart "$PULLED_CHART_PATH" |
+      grep -Fx "name: generic-application"
+    - export RUNTIME_VALUES_FILE="$RUNTIME_DIR/runtime-values.json"
+    - python3 deploy/scripts/render-runtime-values.py "$RUNTIME_VALUES_FILE"
+    - test "$(stat -c '%a' "$RUNTIME_VALUES_FILE")" = "600"
+    - >-
+      helm upgrade --install "$HELM_RELEASE" "$PULLED_CHART_PATH"
+      --namespace "$KUBE_NAMESPACE"
+      --create-namespace=false
+      --values "$RUNTIME_VALUES_FILE"
+      --set-string "image.repository=$IMAGE_REPOSITORY"
+      --set-string "image.digest=$IMAGE_DIGEST"
+      --set-string "image.tag=$RELEASE_TAG"
+      --atomic
+      --cleanup-on-fail
+      --wait
+      --wait-for-jobs
+      --history-max 10
+      --timeout 10m
+    - bash deploy/scripts/verify-deployment.sh
+  after_script:
+    - rm -rf "$CI_PROJECT_DIR/.runtime"
+    - rm -rf /tmp/helm.tar.gz /tmp/linux-amd64

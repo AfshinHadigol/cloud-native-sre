@@ -1,0 +1,5 @@
+Application contract {{ include "generic-application.fullname" . }} is rendered with an immutable image digest.
+Runtime credentials are referenced by Kubernetes Secret name and are not displayed here.
+{{- if .Values.migration.enabled }}
+The migration hook uses only migration.envFrom.existingSecrets and application configuration when enabled.
+{{- end }}

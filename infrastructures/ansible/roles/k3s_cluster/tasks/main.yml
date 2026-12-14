@@ -1,0 +1,82 @@
+---
+- name: Require a supported K3s cluster phase
+  ansible.builtin.assert:
+    that:
+      - k3s_cluster_phase in ['bootstrap', 'join', 'kubeconfig']
+
+- name: Read K3s service state before convergence
+  ansible.builtin.command: systemctl is-active k3s.service
+  register: k3s_service_before
+  changed_when: false
+  failed_when: false
+  when: k3s_cluster_phase in ['bootstrap', 'join']
+
+- name: Install the checksum-verified pinned K3s binary
+  ansible.builtin.get_url:
+    url: "{{ k3s_download_url }}"
+    dest: "{{ k3s_binary_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+    checksum: "sha256:{{ k3s_binary_sha256 }}"
+    timeout: 180
+  register: k3s_binary_install
+  when: k3s_cluster_phase in ['bootstrap', 'join']
+
+- name: Verify the installed binary checksum independently
+  ansible.builtin.command:
+    argv: [sha256sum, "{{ k3s_binary_path }}"]
+  register: k3s_binary_checksum
+  changed_when: false
+  when: k3s_cluster_phase in ['bootstrap', 'join']
+
+- name: Require the exact installed checksum
+  ansible.builtin.assert:
+    that:
+      - k3s_binary_checksum.stdout.split()[0] == k3s_binary_sha256
+  when: k3s_cluster_phase in ['bootstrap', 'join']
+
+- name: Render the phase-specific K3s server configuration
+  ansible.builtin.template:
+    src: "{{ 'config-initial.yaml.j2' if k3s_cluster_phase == 'bootstrap' else 'config-join.yaml.j2' }}"
+    dest: "{{ k3s_config_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  register: k3s_config_render
+  when: k3s_cluster_phase in ['bootstrap', 'join']
+
+- name: Install the version-controlled K3s systemd unit
+  ansible.builtin.template:
+    src: k3s.service.j2
+    dest: "{{ k3s_service_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: k3s_unit_render
+  notify: Reload systemd for K3s
+  when: k3s_cluster_phase in ['bootstrap', 'join']
+
+- name: Apply systemd unit reload before service convergence
+  ansible.builtin.meta: flush_handlers
+
+- name: Record whether an active K3s service requires a controlled restart
+  ansible.builtin.set_fact:
+    k3s_requires_restart: >-
+      {{
+        k3s_service_before.rc == 0 and
+        (k3s_binary_install is changed or k3s_config_render is changed or k3s_unit_render is changed)
+      }}
+  when: k3s_cluster_phase in ['bootstrap', 'join']
+
+- name: Run initial-server bootstrap tasks
+  ansible.builtin.include_tasks: bootstrap.yml
+  when: k3s_cluster_phase == 'bootstrap'
+
+- name: Run serialized joining-server tasks
+  ansible.builtin.include_tasks: join.yml
+  when: k3s_cluster_phase == 'join'
+
+- name: Run kubeconfig and deterministic snapshot tasks
+  ansible.builtin.include_tasks: kubeconfig.yml
+  when: k3s_cluster_phase == 'kubeconfig'

@@ -1,0 +1,34 @@
+---
+- name: Bootstrap the inventory-selected initial embedded-etcd server
+  hosts: k3s_initial_server
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  vars:
+    k3s_cluster_phase: bootstrap
+  roles:
+    - k3s_cluster
+
+- name: Join the remaining embedded-etcd servers one at a time
+  hosts: k3s_servers:!k3s_initial_server
+  serial: 1
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  vars:
+    k3s_cluster_phase: join
+  roles:
+    - k3s_cluster
+
+- name: Export the administrative kubeconfig and create one deterministic snapshot
+  hosts: k3s_initial_server
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  vars:
+    k3s_cluster_phase: kubeconfig
+  roles:
+    - k3s_cluster

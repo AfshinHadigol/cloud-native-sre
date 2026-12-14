@@ -1,0 +1,5 @@
+---
+cloudnativepg_operator_requests_cpu: 100m
+cloudnativepg_operator_requests_memory: 128Mi
+cloudnativepg_operator_limits_cpu: 500m
+cloudnativepg_operator_limits_memory: 512Mi

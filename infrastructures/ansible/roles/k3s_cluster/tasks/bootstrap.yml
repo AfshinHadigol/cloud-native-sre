@@ -1,0 +1,30 @@
+---
+- name: Start the inventory-selected initial K3s server
+  ansible.builtin.systemd_service:
+    name: k3s.service
+    enabled: true
+    state: "{{ 'restarted' if k3s_requires_restart else 'started' }}"
+
+- name: Wait for the initial Kubernetes API
+  ansible.builtin.wait_for:
+    host: "{{ ansible_host }}"
+    port: 6443
+    state: started
+    timeout: 300
+
+- name: Wait for exactly one Ready embedded-etcd server
+  ansible.builtin.shell: |
+    set -euo pipefail
+    nodes="$(k3s kubectl get nodes -o json)"
+    test "$(jq '.items | length' <<<"$nodes")" -eq 1
+    test "$(jq '[.items[] | select(any(.status.conditions[]; .type == "Ready" and .status == "True"))] | length' <<<"$nodes")" -eq 1
+    test "$(jq '[.items[] | select(.metadata.labels["node-role.kubernetes.io/etcd"] != null)] | length' <<<"$nodes")" -eq 1
+    curl --max-time 10 -fsS http://127.0.0.1:2381/health | jq -e '.health == true or .health == "true"' >/dev/null
+  args:
+    executable: /bin/bash
+  register: k3s_bootstrap_ready
+  retries: 60
+  delay: 5
+  until: k3s_bootstrap_ready.rc == 0
+  changed_when: false
+  when: k3s_service_before.rc != 0

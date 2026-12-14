@@ -1,0 +1,20 @@
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: k3s-etcd
+  namespace: {{ monitoring_namespace }}
+  labels:
+    kubernetes.io/service-name: k3s-etcd
+    app.kubernetes.io/name: k3s-etcd
+addressType: IPv4
+ports:
+  - name: http-metrics
+    protocol: TCP
+    port: 2381
+endpoints:
+{% for host in groups['k3s_servers'] %}
+  - addresses: [{{ hostvars[host].ansible_host | quote }}]
+    hostname: {{ host }}
+    conditions:
+      ready: true
+{% endfor %}

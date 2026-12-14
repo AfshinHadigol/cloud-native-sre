@@ -1,0 +1,9 @@
+---
+- name: Run read-only monitoring preflight on the K3s servers
+  hosts: k3s_servers
+  gather_facts: true
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  roles:
+    - monitoring_preflight

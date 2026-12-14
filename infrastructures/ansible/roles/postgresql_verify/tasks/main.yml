@@ -1,0 +1,205 @@
+---
+- name: Require verification from the inventory-selected initial server
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == groups['k3s_initial_server'][0]
+
+- name: Verify CloudNativePG topology, storage, Services, replication, and settings
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespace={{ postgresql_namespace | quote }}
+    cluster_name={{ postgresql_cluster_name | quote }}
+    cluster="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get cluster "$cluster_name" -o json)"
+    test "$(jq -r '.spec.instances' <<<"$cluster")" -eq 3
+    test "$(jq -r '.status.instances' <<<"$cluster")" -eq 3
+    test "$(jq -r '.status.readyInstances' <<<"$cluster")" -eq 3
+    test "$(jq '[.status.conditions[] | select(.type == "Ready" and .status == "True")] | length' <<<"$cluster")" -eq 1
+    test "$(jq -r '.spec.enableSuperuserAccess' <<<"$cluster")" = false
+    test "$(jq -r '.spec.postgresql.synchronous.number' <<<"$cluster")" -eq 1
+    test "$(jq -r '.spec.postgresql.synchronous.dataDurability' <<<"$cluster")" = preferred
+    pods="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l "cnpg.io/cluster=$cluster_name" -o json)"
+    test "$(jq '.items | length' <<<"$pods")" -eq 3
+    test "$(jq '[.items[] | select(.status.phase == "Running" and ([.status.containerStatuses[]? | select(.ready == false)] | length) == 0)] | length' <<<"$pods")" -eq 3
+    test "$(jq '[.items[].spec.nodeName] | unique | length' <<<"$pods")" -eq 3
+    test "$(jq '[.items[] | select(.metadata.labels.role == "primary")] | length' <<<"$pods")" -eq 1
+    test "$(jq '[.items[] | select(.metadata.labels.role == "replica")] | length' <<<"$pods")" -eq 2
+    services="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get service -o json)"
+    for suffix in rw ro r; do test "$(jq --arg name "${cluster_name}-${suffix}" '[.items[] | select(.metadata.name == $name and .spec.type == "ClusterIP")] | length' <<<"$services")" -eq 1; done
+    test "$(jq '[.items[] | select(.spec.type != "ClusterIP")] | length' <<<"$services")" -eq 0
+    pvcs="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pvc -l "cnpg.io/cluster=$cluster_name" -o json)"
+    test "$(jq '.items | length' <<<"$pvcs")" -eq 3
+    test "$(jq '[.items[] | select(.status.phase == "Bound" and .spec.storageClassName == "local-path" and .spec.resources.requests.storage == "10Gi")] | length' <<<"$pvcs")" -eq 3
+    primary="$(jq -r '.items[] | select(.metadata.labels.role == "primary") | .metadata.name' <<<"$pods")"
+    streaming="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d postgres -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_catalog.pg_stat_replication WHERE state='streaming';")"
+    synchronous="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d postgres -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_catalog.pg_stat_replication WHERE state='streaming' AND sync_state IN ('sync','quorum');")"
+    test "$streaming" -eq 2
+    test "$synchronous" -ge 1
+    sync_names="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d postgres -v ON_ERROR_STOP=1 -c 'SHOW synchronous_standby_names;')"
+    test -n "$sync_names"
+    settings="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d postgres -F $'\t' -v ON_ERROR_STOP=1 -c "SELECT name,setting FROM pg_catalog.pg_settings WHERE name IN ('max_connections','shared_buffers','effective_cache_size','work_mem','maintenance_work_mem','min_wal_size','max_wal_size','checkpoint_timeout','checkpoint_completion_target','statement_timeout','idle_in_transaction_session_timeout','log_min_duration_statement','track_io_timing') ORDER BY name;")"
+    test "$(wc -l <<<"$settings")" -eq 13
+    printf 'cluster=%s\ninstances=3\nprimary=%s\nreplicas=2\nnodes=%s\nstreaming_replicas=%s\nsynchronous_replicas=%s\nsynchronous_standby_names=%s\nservices=rw,ro,r\npvcs=3\nsettings_validated=13\n' "$cluster_name" "$primary" "$(jq -r '[.items[].spec.nodeName] | sort | join(",")' <<<"$pods")" "$streaming" "$synchronous" "$sync_names"
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_verify_core
+  changed_when: false
+
+- name: Verify Operator and exactly three PostgreSQL Prometheus targets
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    service="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-prometheus -o json | jq -r '.items[0].metadata.name')"
+    for attempt in $(seq 1 60); do
+      targets="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${service}:9090/proxy/api/v1/targets")"
+      operator_up="$(jq --arg operator_namespace {{ cloudnativepg_namespace | quote }} '[.data.activeTargets[] | select(.health == "up" and .labels.namespace == $operator_namespace)] | length' <<<"$targets")"
+      postgres_up="$(jq --arg pg_namespace {{ postgresql_namespace | quote }} --arg pod_prefix {{ (postgresql_cluster_name + '-') | quote }} '[.data.activeTargets[] | select(.health == "up" and .labels.namespace == $pg_namespace and ((.labels.pod // "") | startswith($pod_prefix)))] | length' <<<"$targets")"
+      postgres_down="$(jq --arg pg_namespace {{ postgresql_namespace | quote }} --arg pod_prefix {{ (postgresql_cluster_name + '-') | quote }} '[.data.activeTargets[] | select(.health != "up" and .labels.namespace == $pg_namespace and ((.labels.pod // "") | startswith($pod_prefix)))] | length' <<<"$targets")"
+      if test "$operator_up" -eq 1 -a "$postgres_up" -eq 3 -a "$postgres_down" -eq 0; then break; fi
+      sleep 5
+    done
+    test "$operator_up" -eq 1
+    test "$postgres_up" -eq 3
+    test "$postgres_down" -eq 0
+    printf '{"service":"%s","operator_up":%s,"postgres_up":%s,"postgres_down":%s}\n' "$service" "$operator_up" "$postgres_up" "$postgres_down"
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_verify_targets
+  changed_when: false
+
+- name: Detect whether the explicit database catalog is reconciled
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig, "{{ k3s_kubeconfig_materialized_path }}", -n, "{{ postgresql_namespace }}", get, database, ip-country, -o, name, --ignore-not-found]
+  delegate_to: localhost
+  become: false
+  register: postgresql_verify_catalog_presence
+  changed_when: false
+
+- name: Verify native database, roles, extension, credentials, and runtime restrictions
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    namespace={{ postgresql_namespace | quote }}
+    for attempt in $(seq 1 30); do
+      database="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get database ip-country -o json)"
+      roles="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get databaserole -l postgresql.cnpg.io/database=ip_country -o json)"
+      database_applied="$(jq -r '.status.applied // false' <<<"$database")"
+      roles_applied="$(jq '[.items[] | select(.status.applied == true)] | length' <<<"$roles")"
+      if test "$database_applied" = true -a "$roles_applied" -eq 3; then break; fi
+      sleep 2
+    done
+    test "$database_applied" = true
+    test "$roles_applied" -eq 3
+    for secret in ip-country-db-owner ip-country-db-migration ip-country-db-runtime; do
+      value="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get secret "$secret" -o json)"
+      test "$(jq -r '.type' <<<"$value")" = kubernetes.io/basic-auth
+      test "$(jq -r '[.data | keys[]] | sort | join(",")' <<<"$value")" = DATABASE_URL,database,host,password,port,sslmode,uri,username
+    done
+    primary="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l cnpg.io/cluster={{ postgresql_cluster_name | quote }},role=primary -o jsonpath='{.items[0].metadata.name}')"
+    extension="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d ip_country -v ON_ERROR_STOP=1 -c "SELECT extname FROM pg_catalog.pg_extension WHERE extname='pg_stat_statements';")"
+    test "$extension" = pg_stat_statements
+    restrictions="$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec "$primary" -c postgres -- psql -XAt -d ip_country -v ON_ERROR_STOP=1 -c "SELECT NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls AND NOT has_database_privilege(rolname,'ip_country','CREATE') AND NOT has_schema_privilege(rolname,'public','CREATE') FROM pg_catalog.pg_roles WHERE rolname='ip_country_app';")"
+    test "$restrictions" = t
+    printf 'database=ip_country\ndatabase_applied=true\nroles_applied=3\nextension=pg_stat_statements\ncredential_secrets=3\nruntime_restricted=true\n'
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_verify_catalog
+  changed_when: false
+  when: postgresql_verify_catalog_presence.stdout | trim != ''
+
+- name: Validate every PostgreSQL dashboard expression against live Prometheus
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ k3s_repository_root }}/ansible/roles/postgresql_verify/files/verify-postgresql-promql.py"
+      - --kubeconfig
+      - "{{ k3s_kubeconfig_materialized_path }}"
+      - --dashboard-dir
+      - "{{ k3s_repository_root }}/platform/postgresql/dashboards"
+      - --namespace
+      - "{{ monitoring_namespace }}"
+      - --service
+      - "{{ (postgresql_verify_targets.stdout | from_json).service }}"
+  delegate_to: localhost
+  become: false
+  register: postgresql_verify_promql
+  changed_when: false
+  when: postgresql_verify_catalog_presence.stdout | trim != ''
+
+- name: Validate PostgreSQL alert catalog, steady state, routing, and inhibition
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    prometheus={{ (postgresql_verify_targets.stdout | from_json).service | quote }}
+    for attempt in $(seq 1 60); do
+      rules="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${prometheus}:9090/proxy/api/v1/rules")"
+      loaded="$(jq '[.data.groups[].rules[] | select(.name | IN({% for alert in postgresql_custom_alerts %}{{ alert | to_json }}{% if not loop.last %},{% endif %}{% endfor %}))] | length' <<<"$rules")"
+      firing="$(jq -r '[.data.groups[].rules[] | select(.type == "alerting") | .alerts[]? | select(.state == "firing") | .labels.alertname] | unique | sort | join(",")' <<<"$rules")"
+      if test "$loaded" -eq {{ postgresql_custom_alerts | length }} && { test -z "$firing" || test "$firing" = Watchdog; }; then break; fi
+      sleep 5
+    done
+    test "$loaded" -eq {{ postgresql_custom_alerts | length }}
+    test -z "$firing" -o "$firing" = Watchdog
+    alertmanager="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get service -l app={{ monitoring_release }}-alertmanager -o json | jq -r '.items[0].metadata.name')"
+    status="$(kubectl --kubeconfig "$kubeconfig" get --raw "/api/v1/namespaces/{{ monitoring_namespace }}/services/http:${alertmanager}:9093/proxy/api/v2/status")"
+    config="$(jq -r '.config.original' <<<"$status")"
+    grep -Fq 'receiver: assessment-critical' <<<"$config"
+    grep -Fq 'receiver: assessment-warning' <<<"$config"
+    grep -Fq -- '- component' <<<"$config"
+    grep -Fq -- '- namespace' <<<"$config"
+    grep -Fq -- '- cluster' <<<"$config"
+    grep -Fq 'alertname="CloudNativePGNoPrimary"' <<<"$config"
+    grep -Fq 'CloudNativePGInsufficientReplicas' <<<"$config"
+    printf 'alerts=%s\nfiring=%s\nrouting=valid\ninhibition=valid\n' "$loaded" "${firing:-none}"
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_verify_alerts
+  changed_when: false
+  when: postgresql_verify_catalog_presence.stdout | trim != ''
+
+- name: Read the protected Grafana catalog
+  ansible.builtin.shell: |
+    set -euo pipefail
+    kubeconfig={{ k3s_kubeconfig_materialized_path | quote }}
+    password="$(kubectl --kubeconfig "$kubeconfig" -n {{ monitoring_namespace }} get secret {{ monitoring_grafana_secret }} -o jsonpath='{.data.admin-password}' | base64 --decode)"
+    base="http://{{ k3s_initial_address }}:{{ monitoring_grafana_nodeport }}"
+    folders="$(curl --max-time 20 -fsS -u "admin:$password" "$base/api/search?type=dash-folder")"
+    dashboards="$(curl --max-time 20 -fsS -u "admin:$password" "$base/api/search?type=dash-db")"
+    jq -n --argjson folders "$folders" --argjson dashboards "$dashboards" '{folders:[$folders[]|{title,uid}],dashboards:[$dashboards[]|{title,uid,folderTitle}]}'
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  register: postgresql_grafana_catalog_protected
+  changed_when: false
+  no_log: true
+  when: postgresql_verify_catalog_presence.stdout | trim != ''
+
+- name: Require the real PostgreSQL folder and two curated dashboards
+  ansible.builtin.assert:
+    that:
+      - postgresql_grafana_catalog.folders | selectattr('title', 'equalto', '07 — PostgreSQL') | list | length == 1
+      - postgresql_grafana_catalog.dashboards | selectattr('uid', 'equalto', 'cnpg-cluster-overview') | list | length == 1
+      - postgresql_grafana_catalog.dashboards | selectattr('uid', 'equalto', 'postgresql-capacity') | list | length == 1
+      - postgresql_grafana_catalog.dashboards | selectattr('folderTitle', 'equalto', '07 — PostgreSQL') | list | length == 2
+  vars:
+    postgresql_grafana_catalog: "{{ postgresql_grafana_catalog_protected.stdout | from_json }}"
+  when: postgresql_verify_catalog_presence.stdout | trim != ''
+
+- name: Report concise PostgreSQL verification
+  ansible.builtin.debug:
+    msg:
+      core: "{{ postgresql_verify_core.stdout_lines }}"
+      prometheus: "{{ postgresql_verify_targets.stdout | from_json }}"
+      catalog: "{{ postgresql_verify_catalog.stdout_lines | default(['not explicitly reconciled']) }}"
+      promql: "{{ (postgresql_verify_promql.stdout | default('{}')) | from_json }}"
+      alerts: "{{ postgresql_verify_alerts.stdout_lines | default(['not explicitly reconciled']) }}"
+      changed_contract: 0

@@ -1,0 +1,67 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: postgresql-platform-alerts
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+    app.kubernetes.io/part-of: postgresql-platform
+spec:
+  groups:
+    - name: cloudnativepg-stage.rules
+      rules:
+        - alert: CloudNativePGClusterNotHealthy
+          expr: min(cnpg_collector_up{namespace="database",pod=~"stage-postgresql-.*"}) < 1
+          for: 5m
+          labels: {severity: critical, team: sre, environment: stage, component: cloudnativepg, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "CloudNativePG cluster health collector is failing", description: "At least one stage-postgresql instance collector has failed for five minutes.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#cloudnativepgclusternothealthy", dashboard_url: "/d/cnpg-cluster-overview", panel: "PostgreSQL targets UP"}
+        - alert: CloudNativePGNoPrimary
+          expr: count(cnpg_pg_replication_in_recovery{namespace="database",pod=~"stage-postgresql-.*"} == 0) < 1
+          for: 1m
+          labels: {severity: critical, team: sre, environment: stage, component: cloudnativepg, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "CloudNativePG cluster has no primary", description: "stage-postgresql has reported no writable primary for one minute.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#cloudnativepgnoprimary", dashboard_url: "/d/cnpg-cluster-overview", panel: "Primary identity"}
+        - alert: CloudNativePGInstanceDown
+          expr: up{namespace="database",pod=~"stage-postgresql-.*"} == 0
+          for: 5m
+          labels: {severity: warning, team: sre, environment: stage, component: cloudnativepg, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "CloudNativePG instance target is down", description: "PostgreSQL metrics target {{ $labels.pod }} is down.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#cloudnativepginstancedown", dashboard_url: "/d/cnpg-cluster-overview", panel: "PostgreSQL targets UP"}
+        - alert: CloudNativePGInsufficientReplicas
+          expr: max(cnpg_pg_replication_streaming_replicas{namespace="database",pod=~"stage-postgresql-.*"}) < 2
+          for: 5m
+          labels: {severity: warning, team: sre, environment: stage, component: cloudnativepg, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "CloudNativePG has insufficient streaming replicas", description: "The primary has fewer than two streaming replicas.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#cloudnativepginsufficientreplicas", dashboard_url: "/d/cnpg-cluster-overview", panel: "Streaming replicas"}
+        - alert: CloudNativePGReplicationLagHigh
+          expr: max(cnpg_pg_replication_lag{namespace="database",pod=~"stage-postgresql-.*"}) > 30
+          for: 10m
+          labels: {severity: warning, team: sre, environment: stage, component: cloudnativepg, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "CloudNativePG replication lag is high", description: "A stage-postgresql replica is more than 30 seconds behind.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#cloudnativepgreplicationlaghigh", dashboard_url: "/d/cnpg-cluster-overview", panel: "Replication lag"}
+        - alert: CloudNativePGSynchronousReplicaUnavailable
+          expr: sum(cnpg_synchronous_replication_replicas{namespace="database",sync_state=~"sync|quorum"}) < 1
+          for: 2m
+          labels: {severity: critical, team: sre, environment: stage, component: cloudnativepg, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "Synchronous PostgreSQL replica is unavailable", description: "stage-postgresql has no healthy synchronous standby.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#cloudnativepgsynchronousreplicaunavailable", dashboard_url: "/d/cnpg-cluster-overview", panel: "Synchronous standby state"}
+        - alert: PostgreSQLConnectionsHigh
+          expr: sum(cnpg_backends_total{namespace="database",pod=~"stage-postgresql-.*"}) / max(cnpg_pg_settings_setting{namespace="database",name="max_connections",pod=~"stage-postgresql-.*"}) > 0.8
+          for: 10m
+          labels: {severity: warning, team: sre, environment: stage, component: postgresql, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "PostgreSQL connection utilization is high", description: "PostgreSQL backend use exceeds 80 percent of max_connections.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#postgresqlconnectionshigh", dashboard_url: "/d/postgresql-capacity", panel: "Connection utilization"}
+        - alert: PostgreSQLDeadlocksDetected
+          expr: sum(rate(cnpg_pg_stat_database_deadlocks{namespace="database",pod=~"stage-postgresql-.*"}[5m])) > 0
+          for: 5m
+          labels: {severity: warning, team: sre, environment: stage, component: postgresql, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "PostgreSQL deadlocks detected", description: "PostgreSQL reports a non-zero deadlock rate.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#postgresqldeadlocksdetected", dashboard_url: "/d/postgresql-capacity", panel: "Deadlocks"}
+        - alert: PostgreSQLStorageAlmostFull
+          expr: max(kubelet_volume_stats_used_bytes{namespace="database",persistentvolumeclaim=~"stage-postgresql-.*"} / kubelet_volume_stats_capacity_bytes{namespace="database",persistentvolumeclaim=~"stage-postgresql-.*"}) > 0.85
+          for: 15m
+          labels: {severity: critical, team: sre, environment: stage, component: postgresql, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "PostgreSQL storage is almost full", description: "A PostgreSQL PVC exceeds 85 percent utilization.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#postgresqlstoragealmostfull", dashboard_url: "/d/postgresql-capacity", panel: "Storage utilization"}
+        - alert: PostgreSQLWALRetentionHigh
+          expr: max(cnpg_wal_retention_retained_bytes{namespace="database",pod=~"stage-postgresql-.*"}) > 1073741824
+          for: 15m
+          labels: {severity: warning, team: sre, environment: stage, component: postgresql, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "PostgreSQL WAL retention is high", description: "A replication slot retains more than one GiB of WAL.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#postgresqlwalretentionhigh", dashboard_url: "/d/postgresql-capacity", panel: "WAL retention"}
+        - alert: CloudNativePGOperatorReconcileErrors
+          expr: sum(rate(controller_runtime_reconcile_errors_total{namespace="cnpg-system"}[5m])) > 0
+          for: 10m
+          labels: {severity: warning, team: sre, environment: stage, component: cloudnativepg, namespace: database, cluster: stage-postgresql, service: stage-postgresql}
+          annotations: {summary: "CloudNativePG Operator reconciliation errors detected", description: "The CloudNativePG Operator has sustained reconciliation errors.", runbook_url: "platform/postgresql/runbooks/postgresql-alerts.md#cloudnativepgoperatorreconcileerrors", dashboard_url: "/d/cnpg-cluster-overview", panel: "Operator reconcile rate"}

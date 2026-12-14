@@ -1,0 +1,24 @@
+---
+# Copy this reviewed shape into stage.yml with unique SQL identifiers and
+# Kubernetes Secret names, then run `make postgresql-databases` explicitly.
+postgresql_databases:
+  - name: example_app
+    owner_role: example_app_owner
+    migration_role: example_app_migration
+    runtime_role: example_app_runtime
+    owner_secret_name: example-app-db-owner
+    migration_secret_name: example-app-db-migration
+    runtime_secret_name: example-app-db-runtime
+    schema: public
+    extensions:
+      - pg_stat_statements
+    runtime_privileges: [SELECT, INSERT, UPDATE, DELETE]
+    connection:
+      service: stage-postgresql-rw
+      port: 5432
+      sslmode: require
+    application_handoff:
+      target_namespace: example-app
+      target_runtime_secret_name: example-app-database
+      target_migration_secret_name: example-app-database-migration
+

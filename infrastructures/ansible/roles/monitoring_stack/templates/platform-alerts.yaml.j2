@@ -1,0 +1,95 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: k3s-platform-alerts
+  namespace: {{ monitoring_namespace }}
+  labels:
+    app.kubernetes.io/part-of: kube-prometheus-stack
+    release: {{ monitoring_release }}
+spec:
+  groups:
+    - name: k3s-platform.rules
+      rules:
+        # Node, Pod, Deployment, StatefulSet, PVC, target, rule-failure, and
+        # Prometheus health coverage comes from the pinned kube-prometheus-stack
+        # rules. These Stage-specific rules cover only gaps in that catalog.
+        - alert: KubernetesAPIServerHigh5xx
+          expr: ((sum(rate(apiserver_request_total{code=~"5.."}[5m])) or vector(0)) / clamp_min(sum(rate(apiserver_request_total[5m])), 0.001) > 0.05) and (sum(increase(apiserver_request_total[5m])) >= 100)
+          for: 5m
+          labels: {severity: warning, team: sre, environment: stage, component: apiserver, namespace: kube-system, cluster: stage-k3s}
+          annotations:
+            summary: "Kubernetes API server 5xx ratio is high"
+            description: "API server 5xx responses exceed five percent after at least 100 requests in five minutes."
+            runbook_url: "{{ monitoring_runbook_base_url }}#kubernetesapiserverhigh5xx"
+            dashboard_url: "/d/k8s-apiserver"
+            panel: "Error rate"
+        - alert: KubernetesAPIServerHighLatency
+          expr: (histogram_quantile(0.99, sum by (le) (rate(apiserver_request_duration_seconds_bucket{verb!~"WATCH|CONNECT"}[5m]))) > 1) and (sum(increase(apiserver_request_duration_seconds_count{verb!~"WATCH|CONNECT"}[5m])) >= 100)
+          for: 10m
+          labels: {severity: warning, team: sre, environment: stage, component: apiserver, namespace: kube-system, cluster: stage-k3s}
+          annotations:
+            summary: "Kubernetes API server latency is high"
+            description: "Non-streaming API request p99 latency exceeds one second after at least 100 requests in five minutes."
+            runbook_url: "{{ monitoring_runbook_base_url }}#kubernetesapiserverhighlatency"
+            dashboard_url: "/d/k8s-apiserver"
+            panel: "Request p99 latency"
+        - alert: CoreDNSErrorRatioHigh
+          expr: (((sum(rate(coredns_dns_responses_total{rcode=~"SERVFAIL|REFUSED"}[5m])) or vector(0)) / clamp_min(sum(rate(coredns_dns_responses_total[5m])), 0.001)) > 0.05) and (sum(increase(coredns_dns_responses_total[5m])) >= 50)
+          for: 5m
+          labels: {severity: warning, team: sre, environment: stage, component: coredns, namespace: kube-system, cluster: stage-k3s}
+          annotations:
+            summary: "CoreDNS actionable error ratio is high"
+            description: "SERVFAIL and REFUSED responses exceed five percent after at least 50 DNS responses in five minutes."
+            runbook_url: "{{ monitoring_runbook_base_url }}#corednserrorratiohigh"
+            dashboard_url: "/d/coredns-k3s"
+            panel: "DNS error rate"
+        - alert: PrometheusStorageAlmostFull
+          expr: (kubelet_volume_stats_used_bytes{namespace="monitoring",persistentvolumeclaim=~".*prometheus.*"} / kubelet_volume_stats_capacity_bytes{namespace="monitoring",persistentvolumeclaim=~".*prometheus.*"}) > 0.85
+          for: 15m
+          labels: {severity: warning, team: sre, environment: stage, component: prometheus, namespace: monitoring, cluster: stage-k3s}
+          annotations:
+            summary: "Prometheus persistent storage is almost full"
+            description: "Prometheus PVC {{ "{{" }} $labels.persistentvolumeclaim {{ "}}" }} exceeds 85 percent utilization."
+            runbook_url: "{{ monitoring_runbook_base_url }}#prometheusstoragealmostfull"
+            dashboard_url: "/d/k8s-pv"
+            panel: "Prometheus storage utilization"
+        - alert: K3sEtcdMemberDown
+          expr: up{job="k3s-etcd"} == 0
+          for: 2m
+          labels: {severity: critical, team: sre, environment: stage, component: etcd, namespace: monitoring, service: k3s-etcd, cluster: stage-k3s}
+          annotations:
+            summary: "Embedded-etcd member is down"
+            description: "Embedded-etcd target {{ "{{" }} $labels.instance {{ "}}" }} is unavailable."
+            runbook_url: "{{ monitoring_runbook_base_url }}#k3setcdmemberdown"
+            dashboard_url: "/d/etcd-cluster"
+            panel: "Members UP"
+        - alert: K3sEtcdNoLeader
+          expr: sum(etcd_server_is_leader{job="k3s-etcd"}) < 1
+          for: 1m
+          labels: {severity: critical, team: sre, environment: stage, component: etcd, namespace: monitoring, service: k3s-etcd, cluster: stage-k3s}
+          annotations:
+            summary: "Embedded etcd has no leader"
+            description: "The embedded-etcd cluster has no reported leader."
+            runbook_url: "{{ monitoring_runbook_base_url }}#k3setcdnoleader"
+            dashboard_url: "/d/etcd-cluster"
+            panel: "Leader count"
+        - alert: K3sEtcdHighFsyncDuration
+          expr: histogram_quantile(0.99, sum by (le) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="k3s-etcd"}[5m]))) > 0.1
+          for: 10m
+          labels: {severity: warning, team: sre, environment: stage, component: etcd, namespace: monitoring, service: k3s-etcd, cluster: stage-k3s}
+          annotations:
+            summary: "Embedded-etcd WAL fsync latency is high"
+            description: "The 99th percentile WAL fsync duration exceeds 100 milliseconds."
+            runbook_url: "{{ monitoring_runbook_base_url }}#k3setcdhighfsyncduration"
+            dashboard_url: "/d/etcd-cluster"
+            panel: "WAL fsync p99"
+        - alert: K3sEtcdDatabaseSizeHigh
+          expr: max(etcd_mvcc_db_total_size_in_bytes{job="k3s-etcd"}) > 1073741824
+          for: 15m
+          labels: {severity: warning, team: sre, environment: stage, component: etcd, namespace: monitoring, service: k3s-etcd, cluster: stage-k3s}
+          annotations:
+            summary: "Embedded-etcd database is large"
+            description: "The embedded-etcd database exceeds one GiB."
+            runbook_url: "{{ monitoring_runbook_base_url }}#k3setcddatabasesizehigh"
+            dashboard_url: "/d/etcd-cluster"
+            panel: "Database size"

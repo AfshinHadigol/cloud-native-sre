@@ -1,0 +1,3 @@
+---
+# Helm Controller convergence is implemented in tasks/main.yml so HelmChartConfig
+# is always applied before the pinned HelmChart and readiness gates remain adjacent.

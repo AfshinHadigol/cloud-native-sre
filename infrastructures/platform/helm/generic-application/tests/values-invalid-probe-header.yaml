@@ -1,0 +1,10 @@
+application:
+  name: invalid-probe-header
+image:
+  repository: registry.example.invalid/team/service
+  digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+probes:
+  liveness:
+    httpHeaders:
+      - name: Host
+        value: ""

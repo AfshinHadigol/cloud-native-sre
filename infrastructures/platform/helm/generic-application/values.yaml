@@ -1,0 +1,86 @@
+application:
+  name: ""
+
+image:
+  repository: ""
+  digest: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+container:
+  port: 8080
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+  nodePort: null
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+
+runtimeSecret:
+  create: false
+  name: ""
+  stringData: {}
+
+envFrom:
+  existingSecrets: []
+
+migration:
+  enabled: false
+  command: []
+  serviceAccountName: default
+  envFrom:
+    existingSecrets: []
+
+probes:
+  liveness:
+    enabled: true
+    path: /health/live
+    httpHeaders: []
+  readiness:
+    enabled: true
+    path: /health/ready
+    httpHeaders: []
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+
+monitoring:
+  enabled: false
+  serviceMonitor:
+    enabled: false
+    path: /metrics
+    port: http
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    groups: []
+  dashboard:
+    enabled: false
+    folder: ""
+    json: ""
+
+resources: {}
+
+podAntiAffinity:
+  enabled: true
+
+deploymentMetadata:
+  releaseTag: ""
+  sourceCommit: ""
+  pipelineId: ""

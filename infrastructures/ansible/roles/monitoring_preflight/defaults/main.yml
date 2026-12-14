@@ -1,0 +1,11 @@
+---
+monitoring_chart_name: kube-prometheus-stack
+monitoring_chart_version: "85.0.1"
+monitoring_chart_app_version: "v0.90.1"
+monitoring_chart_url: "https://github.com/prometheus-community/helm-charts/releases/download/kube-prometheus-stack-85.0.1/kube-prometheus-stack-85.0.1.tgz"
+monitoring_chart_sha256: "618e9ba12a25a99ece320455ceacfa3f4d6fcb7cc8797d3202442e54b319fe4f"
+monitoring_namespace: monitoring
+monitoring_release: kube-prometheus-stack
+monitoring_grafana_nodeport: 30300
+monitoring_reserved_application_nodeport: 30080
+monitoring_minimum_root_free_bytes: 10737418240

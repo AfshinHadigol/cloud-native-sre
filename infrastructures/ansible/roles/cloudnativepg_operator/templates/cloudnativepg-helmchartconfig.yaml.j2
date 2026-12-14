@@ -1,0 +1,26 @@
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: {{ cloudnativepg_release }}
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    image:
+      repository: ghcr.io/cloudnative-pg/cloudnative-pg
+      tag: "1.30.0@sha256:a2701eb97cdd2a34b1fdb2cb51987f544b706e40bec72ae7146cd8580efefebb"
+      pullPolicy: IfNotPresent
+    crds:
+      create: true
+    config:
+      clusterWide: true
+    monitoring:
+      podMonitorEnabled: true
+      podMonitorAdditionalLabels:
+        release: {{ monitoring_release }}
+    resources:
+      requests:
+        cpu: {{ cloudnativepg_operator_requests_cpu }}
+        memory: {{ cloudnativepg_operator_requests_memory }}
+      limits:
+        cpu: {{ cloudnativepg_operator_limits_cpu }}
+        memory: {{ cloudnativepg_operator_limits_memory }}

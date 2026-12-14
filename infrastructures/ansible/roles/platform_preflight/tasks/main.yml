@@ -1,0 +1,192 @@
+---
+- name: Prove Ansible SSH connectivity
+  ansible.builtin.ping:
+
+- name: Prove passwordless sudo from the expected user
+  ansible.builtin.command: sudo -n true
+  become: false
+  changed_when: false
+
+- name: Inspect required platform paths
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/bin/python3
+    - /run/systemd/system
+    - /sys/fs/cgroup/cgroup.controllers
+  register: preflight_platform_paths
+
+- name: Read systemd version
+  ansible.builtin.command: systemctl --version
+  register: preflight_systemd
+  changed_when: false
+
+- name: Read active swap
+  ansible.builtin.command: swapon --show --noheadings
+  register: preflight_swap
+  changed_when: false
+
+- name: Read host runtime service state
+  ansible.builtin.shell: |
+    set -o pipefail
+    printf 'docker=%s\n' "$(systemctl is-active docker.service 2>/dev/null || true)"
+    printf 'containerd=%s\n' "$(systemctl is-active containerd.service 2>/dev/null || true)"
+  args:
+    executable: /bin/bash
+  register: preflight_runtime_services
+  changed_when: false
+
+- name: Verify DNS resolution
+  ansible.builtin.command:
+    argv: [getent, ahostsv4, github.com]
+  register: preflight_dns_resolution
+  until: preflight_dns_resolution.rc == 0
+  retries: 5
+  delay: 3
+  changed_when: false
+
+- name: Verify outbound HTTPS to the immutable release endpoint
+  ansible.builtin.uri:
+    url: "https://github.com/k3s-io/k3s/releases/download/{{ k3s_version | urlencode }}/k3s"
+    method: HEAD
+    status_code: [200, 301, 302]
+    timeout: 30
+    follow_redirects: safe
+  register: preflight_release_endpoint
+  until: preflight_release_endpoint.status in [200, 301, 302]
+  retries: 5
+  delay: 3
+  changed_when: false
+
+- name: Verify a route exists to every inventory node
+  ansible.builtin.command:
+    argv: [ip, route, get, "{{ hostvars[item].ansible_host }}"]
+  loop: "{{ groups['k3s_servers'] }}"
+  changed_when: false
+
+- name: Inspect K3s installation markers
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/local/bin/k3s
+    - /etc/rancher/k3s/config.yaml
+    - /etc/systemd/system/k3s.service
+    - /var/lib/rancher/k3s/server/db/etcd
+  register: preflight_k3s_markers
+
+- name: Read K3s service state
+  ansible.builtin.command: systemctl is-active k3s.service
+  register: preflight_k3s_service
+  changed_when: false
+  failed_when: false
+
+- name: Classify fresh or fully installed state
+  ansible.builtin.set_fact:
+    preflight_marker_count: "{{ preflight_k3s_markers.results | selectattr('stat.exists') | list | length }}"
+    preflight_state: >-
+      {{
+        'fresh'
+        if (preflight_k3s_markers.results | selectattr('stat.exists') | list | length == 0 and preflight_k3s_service.rc != 0)
+        else 'installed-and-consistent'
+        if (preflight_k3s_markers.results | selectattr('stat.exists') | list | length == 4 and preflight_k3s_service.rc == 0)
+        else 'partial-or-inconsistent'
+      }}
+
+- name: Read installed K3s version
+  ansible.builtin.command: /usr/local/bin/k3s --version
+  register: preflight_k3s_version
+  changed_when: false
+  when: preflight_state == 'installed-and-consistent'
+
+- name: Inspect loaded modules and required sysctls
+  ansible.builtin.shell: |
+    set -euo pipefail
+    printf 'overlay=%s\n' "$(grep -c '^overlay ' /proc/modules || true)"
+    printf 'br_netfilter=%s\n' "$(grep -c '^br_netfilter ' /proc/modules || true)"
+    printf 'ipv4_forward=%s\n' "$(sysctl -n net.ipv4.ip_forward 2>/dev/null || true)"
+    printf 'bridge_ipv4=%s\n' "$(sysctl -n net.bridge.bridge-nf-call-iptables 2>/dev/null || true)"
+    printf 'bridge_ipv6=%s\n' "$(sysctl -n net.bridge.bridge-nf-call-ip6tables 2>/dev/null || true)"
+  args:
+    executable: /bin/bash
+  register: preflight_kernel_contract
+  changed_when: false
+
+- name: Read time synchronization
+  ansible.builtin.command: timedatectl show -p NTP -p NTPSynchronized
+  register: preflight_time
+  changed_when: false
+
+- name: Derive root filesystem capacity
+  ansible.builtin.set_fact:
+    preflight_root_mount: "{{ ansible_facts.mounts | selectattr('mount', 'equalto', '/') | first }}"
+
+- name: Enforce immutable platform and capacity requirements
+  ansible.builtin.assert:
+    that:
+      - ansible_user == 'ubuntu'
+      - preflight_platform_paths.results | map(attribute='stat.exists') | min
+      - ansible_facts.distribution == 'Ubuntu'
+      - ansible_facts.distribution_version is version('24.04', '==')
+      - ansible_facts.architecture == 'x86_64'
+      - ansible_facts.kernel is version(k3s_supported_kernel_minimum, '>=')
+      - ansible_facts.processor_vcpus | int >= k3s_minimum_vcpus
+      - ansible_facts.memtotal_mb | int >= k3s_minimum_memory_mb
+      - preflight_root_mount.size_available | int >= k3s_minimum_root_free_bytes
+      - ansible_host in ansible_facts.all_ipv4_addresses
+      - preflight_state in ['fresh', 'installed-and-consistent']
+      - preflight_state != 'installed-and-consistent' or k3s_version in preflight_k3s_version.stdout
+      - "'docker=active' not in preflight_runtime_services.stdout"
+      - "'containerd=active' not in preflight_runtime_services.stdout"
+      - "'NTP=yes' in preflight_time.stdout"
+      - "'NTPSynchronized=yes' in preflight_time.stdout"
+    fail_msg: "{{ inventory_hostname }} failed immutable platform, capacity, runtime, or K3s-state safety checks."
+
+- name: Verify installed K3s network listeners from every node
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item.0].ansible_host }}"
+    port: "{{ item.1 }}"
+    state: started
+    connect_timeout: 3
+    timeout: 15
+  loop: "{{ groups['k3s_servers'] | product([2379, 2380, 2381, 6443, 10250]) | list }}"
+  when: preflight_state == 'installed-and-consistent'
+
+- name: Verify installed Flannel VXLAN interface
+  ansible.builtin.command:
+    argv: [ip, -d, link, show, flannel.1]
+  register: preflight_flannel
+  changed_when: false
+  when: preflight_state == 'installed-and-consistent'
+
+- name: Require the configured VXLAN destination port
+  ansible.builtin.assert:
+    that:
+      - "'vxlan' in preflight_flannel.stdout"
+      - "'dstport 8472' in preflight_flannel.stdout"
+  when: preflight_state == 'installed-and-consistent'
+
+- name: Publish read-only preflight facts
+  ansible.builtin.set_fact:
+    preflight_hostname: "{{ ansible_facts.hostname }}"
+    preflight_node_ip: "{{ ansible_host }}"
+    preflight_os: "{{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}"
+    preflight_cpu: "{{ ansible_facts.processor_vcpus }}"
+    preflight_memory_mb: "{{ ansible_facts.memtotal_mb }}"
+    preflight_root_free_bytes: "{{ preflight_root_mount.size_available }}"
+
+- name: Report concise read-only node preflight
+  ansible.builtin.debug:
+    msg:
+      inventory_name: "{{ inventory_hostname }}"
+      live_hostname: "{{ preflight_hostname }}"
+      address: "{{ preflight_node_ip }}"
+      os: "{{ preflight_os }}"
+      architecture: "{{ ansible_facts.architecture }}"
+      kernel: "{{ ansible_facts.kernel }}"
+      vcpus: "{{ preflight_cpu }}"
+      memory_mb: "{{ preflight_memory_mb }}"
+      root_free_bytes: "{{ preflight_root_free_bytes }}"
+      swap_active: "{{ preflight_swap.stdout | trim | length > 0 }}"
+      k3s_state: "{{ preflight_state }}"
+      network_contract_ports: [2379, 2380, 2381, 6443, 8472, 10250]
+      changed_contract: 0

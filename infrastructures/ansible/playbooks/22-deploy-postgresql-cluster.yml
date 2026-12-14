@@ -1,0 +1,9 @@
+---
+- name: Converge the Stage PostgreSQL cluster
+  hosts: k3s_initial_server
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  roles:
+    - postgresql_cluster

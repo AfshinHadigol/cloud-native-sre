@@ -1,0 +1,110 @@
+---
+- name: Validate Controller, credentials, and Terraform-generated inventory
+  hosts: localhost
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../group_vars/all.yml
+  vars:
+    expected_inventory_path: "{{ k3s_repository_root }}/.runtime/stage/hosts.ini"
+    inventory_target_names: "{{ groups['k3s_servers'] | default([]) }}"
+    inventory_target_ips: "{{ groups['k3s_servers'] | default([]) | map('extract', hostvars, 'ansible_host') | list }}"
+  tasks:
+    - name: Resolve the inventory and expected paths
+      ansible.builtin.command:
+        argv: [realpath, "{{ item }}"]
+      loop:
+        - "{{ ansible_inventory_sources | first }}"
+        - "{{ expected_inventory_path }}"
+      register: preflight_inventory_paths
+      changed_when: false
+
+    - name: Inspect the single materialized private key
+      ansible.builtin.stat:
+        path: "{{ hostvars[inventory_target_names[0]].ansible_ssh_private_key_file }}"
+      register: preflight_private_key
+
+    - name: Validate the private key without exposing it
+      ansible.builtin.command:
+        argv:
+          - ssh-keygen
+          - -y
+          - -f
+          - "{{ hostvars[inventory_target_names[0]].ansible_ssh_private_key_file }}"
+      changed_when: false
+      no_log: true
+
+    - name: Require the exact inventory identity contract
+      ansible.builtin.assert:
+        that:
+          - ansible_inventory_sources | length == 1
+          - preflight_inventory_paths.results[0].stdout == preflight_inventory_paths.results[1].stdout
+          - inventory_target_names | length == k3s_expected_node_count
+          - groups['k3s_initial_server'] | default([]) | length == 1
+          - groups['k3s_initial_server'][0] in inventory_target_names
+          - inventory_target_names | unique | length == k3s_expected_node_count
+          - inventory_target_names | select('match', '^stage-k3s-[0-9]{2}$') | list | length == k3s_expected_node_count
+          - inventory_target_ips | unique | length == k3s_expected_node_count
+          - k3s_controller_management_ip not in inventory_target_ips
+          - inventory_target_ips | intersect(k3s_retired_inventory_ips) | length == 0
+          - inventory_target_ips | intersect(ansible_facts.all_ipv4_addresses | default([])) | length == 0
+          - preflight_private_key.stat.exists
+          - preflight_private_key.stat.mode == '0600'
+          - inventory_target_names | map('extract', hostvars, 'ansible_user') | unique | list == ['ubuntu']
+          - inventory_target_names | map('extract', hostvars, 'ansible_ssh_private_key_file') | unique | length == 1
+        fail_msg: The generated Stage inventory, Controller boundary, or materialized key is invalid.
+
+    - name: Require node, Pod, and Service networks to be disjoint
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - >-
+            import ipaddress,json;
+            pod=ipaddress.ip_network('{{ k3s_cluster_cidr }}');
+            svc=ipaddress.ip_network('{{ k3s_service_cidr }}');
+            nodes=[ipaddress.ip_address(v) for v in json.loads('{{ inventory_target_ips | to_json }}')];
+            assert not pod.overlaps(svc);
+            assert all(v not in pod and v not in svc for v in nodes)
+      changed_when: false
+
+    - name: Report the Controller inventory contract
+      ansible.builtin.debug:
+        msg:
+          controller: "{{ ansible_facts.hostname }}"
+          inventory: "{{ preflight_inventory_paths.results[0].stdout }}"
+          targets: "{{ dict(inventory_target_names | zip(inventory_target_ips)) }}"
+          initial_server: "{{ groups['k3s_initial_server'][0] }}"
+          credential_mode: "{{ preflight_private_key.stat.mode }}"
+          changed_contract: 0
+
+- name: Run strictly read-only platform checks on every Stage node
+  hosts: k3s_servers
+  gather_facts: true
+  become: true
+  vars_files:
+    - ../group_vars/all.yml
+  roles:
+    - platform_preflight
+
+- name: Validate collected node identity across the cluster
+  hosts: localhost
+  gather_facts: false
+  become: false
+  vars_files:
+    - ../group_vars/all.yml
+  tasks:
+    - name: Require unique live hostnames and addresses
+      ansible.builtin.assert:
+        that:
+          - groups['k3s_servers'] | map('extract', hostvars, 'preflight_hostname') | unique | length == k3s_expected_node_count
+          - groups['k3s_servers'] | map('extract', hostvars, 'preflight_node_ip') | unique | length == k3s_expected_node_count
+          - groups['k3s_servers'] | map('extract', hostvars, 'preflight_state') | unique | length == 1
+        fail_msg: Node identity is duplicated or K3s installation state is inconsistent across the cluster.
+
+    - name: Report the cluster preflight state
+      ansible.builtin.debug:
+        msg:
+          state: "{{ hostvars[groups['k3s_servers'][0]].preflight_state }}"
+          hosts: "{{ groups['k3s_servers'] }}"
+          changed_contract: 0

@@ -1,0 +1,30 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: k3s-etcd
+  namespace: {{ monitoring_namespace }}
+  labels:
+    app.kubernetes.io/name: k3s-etcd
+    release: {{ monitoring_release }}
+spec:
+  namespaceSelector:
+    matchNames: [{{ monitoring_namespace }}]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: k3s-etcd
+  endpoints:
+    - port: http-metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      path: /metrics
+      scheme: http
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_endpointslice_endpoint_hostname]
+          targetLabel: node
+          action: replace
+        - replacement: stage
+          targetLabel: environment
+          action: replace
+        - replacement: stage-k3s
+          targetLabel: cluster
+          action: replace

@@ -1,0 +1,21 @@
+---
+- name: Render curated dashboard ConfigMaps
+  ansible.builtin.template:
+    src: dashboard-configmap.yaml.j2
+    dest: "{{ monitoring_runtime_dir }}/dashboard-{{ item.uid }}.yaml"
+    mode: "0600"
+  loop: "{{ monitoring_dashboards }}"
+  delegate_to: localhost
+  become: false
+
+- name: Apply curated dashboard ConfigMaps
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig, "{{ k3s_kubeconfig_materialized_path }}", apply, -f, "{{ monitoring_runtime_dir }}/dashboard-{{ item.uid }}.yaml"]
+  loop: "{{ monitoring_dashboards }}"
+  delegate_to: localhost
+  become: false
+  register: monitoring_dashboard_apply
+  until: monitoring_dashboard_apply.rc == 0
+  retries: 5
+  delay: 3
+  changed_when: "'created' in monitoring_dashboard_apply.stdout or 'configured' in monitoring_dashboard_apply.stdout"
